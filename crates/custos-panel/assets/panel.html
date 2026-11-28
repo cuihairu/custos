@@ -25,9 +25,18 @@
  11. source badge  运行参数 OpenWrt UCI      → live value (OpenWrt UCI on
                    (static)                    OpenWrt, 进程参数 elsewhere)
 
-  Demo state kept until its own delivery step: resources editor (step 5)
-  and notifications overrides (step 6) still render prototype sample data;
-  their review buttons intentionally do nothing yet.
+  12. resources add  添加资源 opens the editor with an empty id (disabled,
+      fixed): panel v1 edits existing resources only — creation stays a
+      TOML-file edit and the engine answers honestly for unknown ids
+  13. resources probe探测类型 shows the resource type as read from the
+      engine (e.g. process) instead of the prototype's demo option list
+  14. resource deps  the depends select lists this resource's real
+      dependencies (or stays disabled when the edge is not engine-writable)
+
+  Resources editor (step 5) now renders live engine data (resources.list)
+  and the two-phase apply goes through resources.diff/apply against the
+  TOML file; notifications overrides (step 6) still render prototype
+  sample data and its review button intentionally does nothing yet.
 -->
 <html lang="zh-CN">
 <head>
@@ -118,21 +127,19 @@ mark{background:none;color:var(--accent);font-weight:700}
 </article>
 <article id="resources" data-page hidden>
 <header class="head"><div><h1>监控资源</h1><p>按资源查看探测、依赖、健康状态和恢复计划。</p></div><button class="primary" id="resource-new">添加资源</button></header>
-<div class="tablebox"><table><thead><tr><th>资源</th><th>当前健康</th><th>依赖</th><th>恢复计划</th><th>设置</th></tr></thead><tbody>
-<tr class="selected"><td><b>WAN 网口</b><small class="mono">wan-link</small></td><td><span class="status ok"><i class="dot"></i>健康</span></td><td>无</td><td>无</td><td><button class="link" data-resource="wan">编辑</button></td></tr>
-<tr><td><b>默认网关</b><small class="mono">uplink-gateway</small></td><td><span class="status warn"><i class="dot"></i>检测失败</span></td><td>WAN 网口</td><td>1 项</td><td><button class="link" data-resource="gateway">编辑</button></td></tr>
-<tr><td><b>代理服务</b><small class="mono">proxy-service</small></td><td><span class="status">等待依赖</span></td><td>默认网关</td><td>1 项</td><td><button class="link" data-resource="proxy">编辑</button></td></tr>
+<div class="tablebox"><table><thead><tr><th>资源</th><th>当前健康</th><th>依赖</th><th>恢复计划</th><th>设置</th></tr></thead><tbody id="resource-rows">
+<tr><td><small class="muted">正在读取引擎数据…</small></td><td></td><td></td><td></td><td></td></tr>
 </tbody></table></div>
 <section class="section split">
 <div><div class="between"><h2 id="editor-title">编辑 WAN 网口</h2><span class="status">结构化表单</span></div><div class="label-box gridform">
-<label>资源 ID<input id="res-id" value="wan-link"></label>
-<label>探测类型<select id="probe"><option value="wan">网络接口</option><option value="gateway">默认网关</option><option value="proxy">服务单元</option></select></label>
+<label>资源 ID<input id="res-id" value="wan-link" disabled></label>
+<label>探测类型<select id="probe" disabled><option>process</option></select></label>
 <label>显示名称<input id="res-name" value="WAN 网口"></label>
-<label>依赖资源<select id="depends"><option>无</option><option>WAN 网口</option><option>默认网关</option></select></label>
+<label>依赖资源<select id="depends"><option>无</option></select></label>
 <label>资源探测间隔（秒）<input id="resource-interval" type="number" min="0.001" step="0.001" value="10"></label>
 <label>探测超时（秒）<input id="timeout" type="number" min="0.001" step="0.001" value="2"></label>
-</div><details class="section"><summary>高级 TOML 编辑</summary><div class="note">复制资源块供本地对照。原型仅模拟结构化表单的保存。</div><pre class="mono" id="raw"></pre></details></div>
-<div><h2>依赖与恢复</h2><div class="note" id="resource-note"><b>无上游依赖</b><p>WAN 网口是网关与代理服务的前置资源。</p></div><div class="note section"><b>恢复计划</b><p id="plans">此资源只探测，不执行自动恢复。</p><p class="muted" style="margin-top:6px">启用高风险动作前，需要单独确认影响范围。</p></div></div>
+</div><details class="section"><summary>高级 TOML 编辑</summary><div class="note">复制资源块供本地对照。校验通过后写入监控配置文件。</div><pre class="mono" id="raw"></pre></details></div>
+<div><h2>依赖与恢复</h2><div class="note" id="resource-note"><b>无上游依赖</b><p></p></div><div class="note section"><b>恢复计划</b><p id="plans">此资源只探测，不执行自动恢复。</p><p class="muted" style="margin-top:6px">启用高风险动作前，需要单独确认影响范围。</p></div></div>
 </section>
 <div class="footer"><small>资源写入 TOML，校验通过后备份、替换并重启。</small><button class="primary" data-review="resources">校验并查看改动</button></div>
 </article>
@@ -182,6 +189,7 @@ function go(view){
   $('trail').textContent=labels[view];
   window.scrollTo(0,0);
   if(view==='service')refreshService();
+  if(view==='resources')refreshResources();
 }
 all('[data-go]').forEach(button=>button.addEventListener('click',()=>go(button.dataset.go)));
 
@@ -320,9 +328,12 @@ $('simulate-error').addEventListener('click',async()=>{
 $('apply').addEventListener('click',async()=>{
   $('apply').disabled=true;
   try{
-    const result=await call('settings.apply',candidate);
+    // Route by origin: the resources page goes through resources.apply
+    // (resource-only method; a service section can not ride along).
+    const method=origin==='resources'?'resources.apply':'settings.apply';
+    const result=await call(method,candidate);
     $('apply-result').textContent=result.message;
-    serviceDirty=false;
+    if(origin==='resources'){resourcesDirty=false;}else{serviceDirty=false;}
     // The apply outcome text is the real engine answer (重启中/停止/未检测
     // 到服务管理器); the liveness poll reflects the restart shortly after.
   }catch(e){
@@ -330,34 +341,176 @@ $('apply').addEventListener('click',async()=>{
   }
 });
 
-// Demo state kept until its delivery step (panel.html header comment):
-// the resources editor and notifications overrides still run on prototype
-// sample data; their review buttons intentionally do nothing yet.
-const resources={wan:['wan-link','WAN 网口',0,10,'无上游依赖','此资源只探测，不执行自动恢复。'],gateway:['uplink-gateway','默认网关',1,15,'依赖 WAN 网口','有 1 个已配置的恢复计划。'],proxy:['proxy-service','代理服务',2,20,'依赖默认网关','有 1 个已配置的恢复计划。']};
-let baseline=resources.wan;
-function edit(key){
-  const [id,name,dependency,interval,note,plan]=resources[key];
-  baseline=resources[key];
-  $('timeout').value='2';
-  all('[data-resource]').forEach(button=>button.closest('tr').classList.toggle('selected',button.dataset.resource===key));
-  $('editor-title').textContent='编辑 '+name;
-  $('res-id').value=id;
-  $('res-name').value=name;
-  $('probe').value=key;
-  $('depends').selectedIndex=dependency;
-  $('resource-interval').value=interval;
-  $('resource-note').textContent=note;
-  $('plans').textContent=plan;
-  $('raw').textContent=['[[resources]]','id = "'+id+'"','display_name = "'+name+'"'].join(String.fromCharCode(10));
+// Resources page: live engine data (resources.list), editor filled from
+// the selected row, two-phase apply through resources.diff/apply.
+let resourcesDirty=false;
+let resourcesCache=[];
+let selected=null;
+
+async function refreshResources(){
+  if(resourcesDirty)return;
+  try{
+    const result=await call('resources.list',{});
+    resourcesCache=result.resources||[];
+    renderResourceRows();
+    const current=resourcesCache.find(r=>r.id===selected);
+    if(current)fillEditor(current);
+    setLive(true);
+  }catch(e){setLive(false);}
 }
-all('[data-resource]').forEach(button=>button.addEventListener('click',()=>edit(button.dataset.resource)));
-$('resource-new').addEventListener('click',()=>{
-  edit('wan');
-  $('editor-title').textContent='添加监控资源';
-  $('res-name').value='';
+function renderResourceRows(){
+  const tbody=$('resource-rows');
+  tbody.replaceChildren();
+  for(const r of resourcesCache){
+    const row=document.createElement('tr');
+    const who=document.createElement('td');
+    const name=document.createElement('b');name.textContent=r.display_name||r.id;
+    const id=document.createElement('small');id.className='mono';id.textContent=r.id;
+    who.append(name,id);
+    const health=document.createElement('td');
+    const badge=document.createElement('span');
+    // Real engine state: ok=健康, fail=检测失败, wait=等待依赖 (its own
+    // probe fine but a failing upstream gates the check), unknown=无观测.
+    if(r.state==='ok'){badge.className='status ok';badge.innerHTML='<i class="dot"></i>健康';}
+    else if(r.state==='fail'){badge.className='status warn';badge.innerHTML='<i class="dot"></i>检测失败';}
+    else if(r.state==='wait'){badge.className='status';badge.textContent='等待依赖';}
+    else{badge.className='status';badge.textContent='无观测';}
+    health.append(badge);
+    const deps=document.createElement('td');
+    deps.textContent=r.dependencies.length?r.dependencies.join('、'):'无';
+    const plans=document.createElement('td');
+    plans.textContent=r.plans?r.plans+' 项':'无';
+    const action=document.createElement('td');
+    const btn=document.createElement('button');
+    btn.className='link';btn.textContent='编辑';
+    btn.addEventListener('click',()=>{selected=r.id;fillEditor(r);all('#resource-rows tr').forEach(t=>t.classList.toggle('selected',t===row));});
+    action.append(btn);
+    row.append(who,health,deps,plans,action);
+    if(selected===r.id)row.classList.add('selected');
+    tbody.append(row);
+  }
+  if(!resourcesCache.length){
+    const row=document.createElement('tr');
+    const cell=row.insertCell();cell.colSpan=5;
+    const empty=document.createElement('small');empty.className='muted';empty.textContent='监控配置中没有资源。';
+    cell.append(empty);
+    tbody.append(row);
+  }
+}
+function clearEditor(){
+  $('editor-title').textContent='编辑监控资源';
+  $('res-id').disabled=true;
+  $('probe').disabled=true;
   $('res-id').value='';
-  $('res-id').focus();
+  $('res-name').value='';
+  $('depends').replaceChildren();
+  const none=document.createElement('option');none.textContent='无';$('depends').append(none);
+  $('depends').disabled=true;
+  $('resource-interval').value='';
+  $('timeout').value='';
+  $('resource-note').textContent='';
+  $('plans').textContent='';
+  $('raw').textContent='';
+}
+function fillEditor(r){
+  $('editor-title').textContent='编辑 '+(r.display_name||r.id);
+  // Id and probe type are fixed facts of an existing block (panel v1 edits
+  // them nowhere — a rename would break dependency references).
+  $('res-id').disabled=true;
+  $('probe').disabled=true;
+  $('res-id').value=r.id;
+  $('probe').replaceChildren();
+  const kind=document.createElement('option');kind.textContent=r.resource_type;$('probe').append(kind);
+  $('res-name').value=r.display_name||'';
+  // The dependency select lists every other resource as a potential
+  // upstream (value = the id the engine keys on, label = display name)
+  // plus 无. Non-writable edges (full [[resources.dependencies]] form or
+  // multi-edge shorthand) stay disabled — the panel refuses to model what
+  // it cannot round-trip (documented adaptation 14).
+  $('depends').replaceChildren();
+  const none=document.createElement('option');none.textContent='无';none.value='无';$('depends').append(none);
+  for(const other of resourcesCache){
+    if(other.id===r.id)continue;
+    const opt=document.createElement('option');
+    opt.value=other.id;
+    opt.textContent=other.display_name||other.id;
+    $('depends').append(opt);
+  }
+  $('depends').disabled=!r.dep_editable;
+  $('depends').value=r.depends_id||'无';
+  $('resource-interval').value=String(r.probe.interval_ms/1000);
+  $('timeout').value=String(r.probe.timeout_ms/1000);
+  // 依赖与恢复 cards, prototype copy with live facts.
+  const note=$('resource-note');
+  note.replaceChildren();
+  const title=document.createElement('b');
+  title.textContent=r.dependencies.length?('依赖 '+r.dependencies.join('、')):'无上游依赖';
+  note.append(title);
+  const body=document.createElement('p');
+  const downstream=(r.dependents||[]).join('、');
+  body.textContent=downstream
+    ?((r.display_name||r.id)+' 是 '+downstream+' 的前置资源。')
+    :'没有资源依赖此资源。';
+  note.append(body);
+  $('plans').textContent=r.plans?('有 '+r.plans+' 个已配置的恢复计划。'):'此资源只探测，不执行自动恢复。';
+  $('raw').textContent=['[[resources]]','id = "'+r.id+'"','display_name = "'+(r.display_name||'')+'"'].join(String.fromCharCode(10));
+}
+// 添加资源: panel v1 edits existing resources only (documented adaptation
+// 12) — the editor opens empty and disabled rather than pretending.
+$('resource-new').addEventListener('click',()=>{
+  clearEditor();
+  $('editor-title').textContent='添加监控资源';
+  $('resource-note').replaceChildren();
+  const title=document.createElement('b');title.textContent='面板暂只支持编辑已有资源';
+  const body=document.createElement('p');body.textContent='新增资源请直接编辑监控配置文件，保存后重启服务。';
+  $('resource-note').append(title,body);
 });
+for(const id of ['res-name','depends','resource-interval','timeout']){
+  $(id).addEventListener('input',()=>{resourcesDirty=true;});
+  $(id).addEventListener('change',()=>{resourcesDirty=true;});
+}
+
+// Two-phase apply for the resources page. The candidate carries only the
+// fields the engine writes (display_name, single dependency edge, probe
+// cadence); intervals go over in seconds and come back as diff rows.
+async function reviewResources(){
+  origin='resources';
+  const id=$('res-id').value.trim();
+  // The prototype's review-page description is the resources-page copy;
+  // the service flow rewrites it, this flow restores it verbatim.
+  $('review-desc').textContent='预览监控资源的更改，以及对正在运行的服务的影响。';
+  if(!id){
+    $('preflight').className='note error';
+    $('preflight').textContent='校验失败 · 请先在列表中选择要编辑的资源。';
+    $('diff').replaceChildren();
+    $('apply').disabled=true;
+    go('review');
+    return;
+  }
+  candidate={resource:{
+    id,
+    display_name:$('res-name').value,
+    // Absent (undefined) = field not submitted = unchanged, both for a
+    // disabled select and for JSON.stringify dropping undefined keys.
+    depends_on:$('depends').disabled?undefined:$('depends').value,
+    interval_sec:+$('resource-interval').value,
+    timeout_sec:+$('timeout').value,
+  }};
+  try{
+    const diff=await call('resources.diff',candidate);
+    renderReview(diff);
+  }catch(e){
+    $('preflight').className='note error';
+    $('preflight').textContent='校验失败 · '+e.message;
+    $('diff').replaceChildren();
+    $('apply').disabled=true;
+  }
+  go('review');
+}
+all('[data-review]').forEach(button=>button.addEventListener('click',()=>{
+  if(button.dataset.review==='service')reviewService();
+  if(button.dataset.review==='resources')reviewResources();
+}));
 $('override').addEventListener('change',()=>{
   const enabled=$('override').checked;
   $('notify-source').textContent=enabled?'面板覆盖':'跟随 TOML';
@@ -371,6 +524,12 @@ for(const name of ['telegram','herald']){
 
 const view=new URLSearchParams(location.search).get('view');
 (async()=>{
+  // No resource selected yet: the editor starts empty (no prototype
+  // sample values), with a pointer at the list.
+  clearEditor();
+  $('resource-note').replaceChildren();
+  const hint=document.createElement('p');hint.textContent='从上方列表选择要编辑的资源。';
+  $('resource-note').append(hint);
   await refreshService();
   await loadStatus();
   if(view==='review'){await reviewService();} else {go(view||'service');}
