@@ -1,0 +1,13 @@
+[package]
+name = "custos-panel"
+description = "Custos desktop settings panel (system webview shell over the engine IPC socket)"
+authors = ["cuihairu <chuihairu@gmail.com>"]
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+custos-ipc = { path = "../custos-ipc" }
+serde_json = { workspace = true }
+tao = "0.38"
+wry = "0.58"

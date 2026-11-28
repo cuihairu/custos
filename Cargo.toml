@@ -17,6 +17,7 @@ members = [
     "crates/custos-cli",
     "crates/custos-dashboard",
     "crates/custos-ipc",
+    "crates/custos-panel",
     "plugins/clash-api",
     "plugins/sunlogin",
     "plugins/network-adapter",

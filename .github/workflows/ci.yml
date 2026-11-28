@@ -27,6 +27,12 @@ jobs:
       # ships the dev headers the 24.04 image had.
       - name: install python dev headers
         run: sudo apt-get update -qq && sudo apt-get install -y -qq python3-dev
+      # custos-panel builds a webkit2gtk webview shell (setux-002); the
+      # runner image has no webkit dev headers by default. libgtk-3-dev
+      # comes in transitively but is listed explicitly so tao/gtk-rs never
+      # half-resolve against a stale cache.
+      - name: install webkit2gtk dev headers
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq libwebkit2gtk-4.1-dev libgtk-3-dev
       # rust-cache can carry pyo3 build outputs probed on the old 24.04 image
       # (python 3.12); the 26.04 image has a different interpreter and no
       # libpython3.12, so the link fails. Drop the stale probe outputs and
