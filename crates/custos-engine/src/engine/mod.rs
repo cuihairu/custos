@@ -335,6 +335,7 @@ mod tests {
             notification: Default::default(),
             dashboard: Default::default(),
             plugins: vec![],
+            service_interval_ms: None,
         };
         let clock = Arc::new(crate::clock::FakeClock::new(1_000));
         let engine = Engine::new(&config, probes, executor, store.clone(), clock.clone());
@@ -389,6 +390,7 @@ mod tests {
                 notification: Default::default(),
                 dashboard: Default::default(),
                 plugins: vec![],
+                service_interval_ms: None,
             };
             let clock = Arc::new(crate::clock::FakeClock::new(1_000));
             let engine = Engine::new(&config, probes, executor, store.clone(), clock.clone());
@@ -637,6 +639,7 @@ mod tests {
             notification: Default::default(),
             dashboard: Default::default(),
             plugins: vec![],
+            service_interval_ms: None,
         };
         let mut engine = Engine::new(
             &config,
@@ -804,6 +807,7 @@ mod tests {
             notification: Default::default(),
             dashboard: Default::default(),
             plugins: vec![],
+            service_interval_ms: None,
         };
         let mut engine = Engine::new(
             &config,
@@ -865,6 +869,7 @@ mod tests {
             notification: Default::default(),
             dashboard: Default::default(),
             plugins: vec![],
+            service_interval_ms: None,
         };
         let mut engine = Engine::new(
             &config,
@@ -908,6 +913,7 @@ mod tests {
             notification: Default::default(),
             dashboard: Default::default(),
             plugins: vec![],
+            service_interval_ms: None,
         };
         let mut engine = Engine::new(
             &config,

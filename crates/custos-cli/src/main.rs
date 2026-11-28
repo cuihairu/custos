@@ -7,6 +7,7 @@
 //! complete configuration for a resource type (src/init.rs).
 
 mod init;
+mod ipc;
 
 use custos_config::ValidatedConfig;
 use std::process::ExitCode;
@@ -190,7 +191,9 @@ fn validate(path: &str) -> ExitCode {
 
 struct StartOptions {
     db_path: String,
-    interval_ms: u64,
+    /// `Some` only when `--interval` was given: an explicit flag outranks
+    /// `[service].interval_ms` in the config (setux-002 precedence).
+    interval_ms: Option<u64>,
     once: bool,
     strict_config: bool,
 }
@@ -198,7 +201,7 @@ struct StartOptions {
 fn parse_start_options(args: &[String]) -> Result<StartOptions, ExitCode> {
     let mut options = StartOptions {
         db_path: "custos.db".to_owned(),
-        interval_ms: 5_000,
+        interval_ms: None,
         once: false,
         strict_config: false,
     };
@@ -220,10 +223,10 @@ fn parse_start_options(args: &[String]) -> Result<StartOptions, ExitCode> {
                     eprintln!("error: --interval requires a value in milliseconds");
                     ExitCode::from(2)
                 })?;
-                options.interval_ms = raw.parse().map_err(|_| {
+                options.interval_ms = Some(raw.parse().map_err(|_| {
                     eprintln!("error: --interval expects milliseconds, got `{raw}`");
                     ExitCode::from(2)
-                })?;
+                })?);
                 i += 2;
             }
             "--once" => {
@@ -272,6 +275,42 @@ fn start(path: &str, args: &[String]) -> ExitCode {
     let store = assembled.store();
     let engine = assembled.engine_mut();
 
+    // Tick interval precedence: an explicit `--interval` flag outranks
+    // `[service].interval_ms` in the config (what the settings panel
+    // persists), which outranks the 5 s default (setux-002).
+    let interval_ms = options
+        .interval_ms
+        .or(config.service_interval_ms)
+        .unwrap_or(5_000);
+
+    // Engine IPC (setux-002): serve live status/settings on the local
+    // socket. A bind failure never kills the engine — it logs and runs
+    // headless; the panel simply shows the disconnected badge.
+    if !options.once {
+        let ipc_ctx = ipc::IpcContext {
+            config_path: path.to_owned(),
+            db_path: options.db_path.clone(),
+            interval_ms,
+            started_at: std::time::Instant::now(),
+            started_at_unix_ms: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0),
+            config: config.clone(),
+            store: store.clone(),
+        };
+        match custos_ipc::IpcServer::bind(custos_ipc::socket_name()) {
+            Ok(server) => {
+                println!("custos: ipc listening on {}", server.path().display());
+                let handler = std::sync::Arc::new(ipc::EngineIpc { ctx: ipc_ctx });
+                std::mem::drop(server.serve_in_background(handler));
+            }
+            Err(err) => {
+                eprintln!("custos: ipc disabled ({err})");
+            }
+        }
+    }
+
     // Optional web dashboard: binds only when `[dashboard].enabled = true`;
     // disabled means zero listeners and no HTTP code path (ADR-0010).
     if config.dashboard.is_enabled() {
@@ -304,7 +343,7 @@ fn start(path: &str, args: &[String]) -> ExitCode {
     println!(
         "custos: watching {} resource(s), tick interval {} ms, db {}, {} notification rule(s)",
         config.resources.len(),
-        options.interval_ms,
+        interval_ms,
         options.db_path,
         config.notification.rules.len()
     );
@@ -351,7 +390,7 @@ fn start(path: &str, args: &[String]) -> ExitCode {
             notification.deliver_due(now, 32);
             break;
         }
-        std::thread::sleep(Duration::from_millis(options.interval_ms));
+        std::thread::sleep(Duration::from_millis(interval_ms));
     }
     ExitCode::SUCCESS
 }
@@ -824,7 +863,7 @@ mod tests {
     fn start_options_default_to_documented_values() {
         let options = parse_start_options(&[]).expect("no args parse");
         assert_eq!(options.db_path, "custos.db");
-        assert_eq!(options.interval_ms, 5_000);
+        assert_eq!(options.interval_ms, None);
         assert!(!options.once);
     }
 
@@ -834,7 +873,7 @@ mod tests {
             parse_start_options(&args(&["--db", "other.db", "--interval", "250", "--once"]))
                 .expect("flags parse");
         assert_eq!(options.db_path, "other.db");
-        assert_eq!(options.interval_ms, 250);
+        assert_eq!(options.interval_ms, Some(250));
         assert!(options.once);
     }
 

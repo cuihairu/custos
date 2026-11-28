@@ -283,6 +283,22 @@ pub(super) struct RawConfig {
     /// Optional web dashboard, disabled by default (docs/guide/dashboard-cli-config.md §9.1).
     #[serde(default)]
     pub(crate) dashboard: Option<dashboard::RawDashboard>,
+    /// Optional runtime parameters the engine owns (setux-002: the desktop
+    /// settings panel's apply step persists the tick interval here). On
+    /// OpenWrt the same value lives in UCI and reaches the engine as a
+    /// `--interval` flag from the init script, which takes precedence.
+    #[serde(default)]
+    pub(crate) service: Option<RawService>,
+}
+
+/// `[service]` — runtime parameters the engine itself owns.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct RawService {
+    /// Engine tick interval in milliseconds (the 检查周期 of the settings
+    /// panel, which edits it in seconds). 0 is rejected: a zero tick would
+    /// spin the loop.
+    pub(crate) interval_ms: u64,
 }
 
 /// One declared plugin process ([[plugins]]).

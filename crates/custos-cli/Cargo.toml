@@ -34,5 +34,10 @@ custos-core = { path = "../custos-core" }
 custos-engine = { path = "../custos-engine" }
 custos-store = { path = "../custos-store" }
 custos-dashboard = { path = "../custos-dashboard" }
+custos-ipc = { path = "../custos-ipc" }
+custos-platform = { path = "../custos-platform" }
 serde_json = { workspace = true }
 tracing = "0.1"
+# Comment-preserving surgical TOML edits for the settings apply chain
+# (setux-002): serde round-trips would strip user comments.
+toml_edit = "0.23"

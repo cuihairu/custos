@@ -37,6 +37,10 @@ pub struct ValidatedConfig {
     pub dashboard: DashboardConfig,
     /// Declared plugin processes (docs/guide/plugins.md §5.1).
     pub plugins: Vec<PluginDef>,
+    /// `[service].interval_ms` when the config declares it: the desktop
+    /// panel persists the tick interval here (setux-002). A `--interval`
+    /// flag still wins over it.
+    pub service_interval_ms: Option<u64>,
 }
 
 /// Global authorization defaults carried into the runtime.
@@ -519,6 +523,15 @@ pub fn load(config_text: &str) -> Result<ValidatedConfig, ConfigError> {
     // Optional dashboard; a missing section means disabled.
     let dashboard = dashboard::parse(raw.dashboard)?;
 
+    if let Some(service) = &raw.service {
+        if service.interval_ms == 0 {
+            return Err(ConfigError::validation(
+                "service.interval_ms",
+                "must be at least 1",
+            ));
+        }
+    }
+
     Ok(ValidatedConfig {
         resources,
         alternative_groups,
@@ -527,5 +540,6 @@ pub fn load(config_text: &str) -> Result<ValidatedConfig, ConfigError> {
         notification,
         dashboard,
         plugins: plugin_defs,
+        service_interval_ms: raw.service.as_ref().map(|s| s.interval_ms),
     })
 }

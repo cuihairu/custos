@@ -114,6 +114,30 @@ pub fn default_power_policy() -> std::sync::Arc<dyn PowerPolicyController> {
     }
 }
 
+/// The service controller for THIS host's init system (setux-002: the
+/// engine IPC apply step stops/restarts the `custos` unit through it).
+/// Hosts whose init system is unknown still get an adapter — one that
+/// refuses every verb with a concrete `Unsupported` reason, never
+/// guess-executes.
+pub fn default_service_controller() -> std::sync::Arc<dyn ServiceController> {
+    #[cfg(windows)]
+    {
+        std::sync::Arc::new(init_systems::scm::ScmController)
+    }
+    #[cfg(all(not(windows), not(target_os = "macos"), not(target_os = "freebsd")))]
+    {
+        std::sync::Arc::from(linux::service_controller())
+    }
+    #[cfg(target_os = "freebsd")]
+    {
+        std::sync::Arc::from(bsd::service_controller())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::sync::Arc::from(macos::service_controller())
+    }
+}
+
 /// Placeholder retained for compatibility; the adapters have landed.
 pub fn not_yet_implemented() -> &'static str {
     "custos-platform: platform adapters are planned for P2 (docs/guide/roadmap.md)"
