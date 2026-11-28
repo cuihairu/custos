@@ -12,7 +12,7 @@
 
 use custos_config::{ChannelConfig, ValidatedConfig};
 use custos_ipc::Handler;
-use custos_model::ResourceId;
+use custos_model::{ResourceId, Severity};
 use custos_platform::ServiceState;
 use custos_store::Store;
 use serde_json::{json, Value};
@@ -68,6 +68,32 @@ struct ResourceFields {
     cur_timeout_ms: u64,
 }
 
+/// Notification candidate from the notifications page (setux-002
+/// deliverable 6): the canonical panel-model section — one catch-all rule
+/// plus the channels the prototype form drives. Applying it REPLACES the
+/// whole `[notification]` section (the prototype's 面板规则整体替换 TOML
+/// 通知段 semantics, stated verbatim in the review).
+struct NotificationFields {
+    severity_min: Severity,
+    local_log: bool,
+    /// `(bot_token, chat_id)` — both required, per the prototype's pair
+    /// copy; `None` = the telegram channel is not part of this candidate.
+    telegram: Option<(String, String)>,
+    /// `(base_url, app, optional token)`.
+    herald: Option<(String, String, Option<String>)>,
+}
+
+/// Baseline the candidate is diffed against, read from the config file on
+/// disk (same rationale as resource candidates: applies land in the file
+/// and take effect on restart, so the file is the source of truth).
+struct NotificationCurrent {
+    severity_min: Severity,
+    local_log: bool,
+    telegram_present: bool,
+    herald_present: bool,
+    rules_count: usize,
+}
+
 impl Handler for EngineIpc {
     fn handle(&self, method: &str, params: &Value) -> Result<Value, String> {
         match method {
@@ -78,6 +104,8 @@ impl Handler for EngineIpc {
             "settings.apply" => self.settings_apply(params),
             "resources.diff" => self.settings_diff(params),
             "resources.apply" => self.resources_apply(params),
+            "notifications.diff" => self.settings_diff(params),
+            "notifications.apply" => self.notifications_apply(params),
             "notify.get" => Ok(self.notify_get()),
             _ => Err(format!("unknown method: {method}")),
         }
@@ -304,7 +332,99 @@ impl EngineIpc {
             rows.extend(resource_rows);
         }
 
+        if let Some(section) = params.get("notification").filter(|v| v.is_object()) {
+            // Field-level problems (bad severity name, half a channel pair)
+            // become preflight problems instead of failing the diff call —
+            // same treatment as the resource page's invalid-input path.
+            match self.notification_fields(section) {
+                Ok((fields, current)) => {
+                    let (notification_rows, notification_problem) =
+                        notification_review_rows(&fields, &current);
+                    if problem.is_none() {
+                        problem = notification_problem;
+                    }
+                    rows.extend(notification_rows);
+                }
+                Err(message) => {
+                    if problem.is_none() {
+                        problem = Some(message);
+                    }
+                }
+            }
+        }
+
         Ok((rows, problem.is_none(), problem))
+    }
+
+    /// Parses the `notification` section of a diff/apply candidate into the
+    /// canonical panel-model fields, plus the on-disk baseline it diffs
+    /// against. Validation problems come back as Err here; the diff hook
+    /// turns them into preflight problems and apply refuses with the same
+    /// message, so the page shows them in the preflight card either way.
+    fn notification_fields(
+        &self,
+        section: &Value,
+    ) -> Result<(NotificationFields, NotificationCurrent), String> {
+        let current = notification_current(&self.fresh_config()?);
+
+        let severity_min = match section.get("severity_min").and_then(Value::as_str) {
+            Some(name) => {
+                Severity::from_wire(name).ok_or_else(|| "最低通知级别无效。".to_string())?
+            }
+            None => current.severity_min,
+        };
+        let local_log = section
+            .get("local_log")
+            .and_then(Value::as_bool)
+            .unwrap_or(current.local_log);
+
+        // Telegram: absent object or both fields empty = not configuring;
+        // exactly one filled = the prototype's pair-check failure.
+        let telegram = match section.get("telegram").filter(|v| v.is_object()) {
+            None => None,
+            Some(t) => {
+                let token = t.get("token").and_then(Value::as_str).unwrap_or("");
+                let chat = t.get("chat_id").and_then(Value::as_str).unwrap_or("");
+                if token.is_empty() && chat.is_empty() {
+                    None
+                } else if token.is_empty() || chat.is_empty() {
+                    return Err("同时填写机器人令牌和接收会话 ID。".to_string());
+                } else {
+                    Some((token.to_owned(), chat.to_owned()))
+                }
+            }
+        };
+        let herald = match section.get("herald").filter(|v| v.is_object()) {
+            None => None,
+            Some(h) => {
+                let url = h.get("base_url").and_then(Value::as_str).unwrap_or("");
+                let app = h.get("app").and_then(Value::as_str).unwrap_or("");
+                if url.is_empty() && app.is_empty() {
+                    None
+                } else if url.is_empty() || app.is_empty() {
+                    return Err("填写 Herald 服务地址和应用 ID。".to_string());
+                } else {
+                    Some((
+                        url.to_owned(),
+                        app.to_owned(),
+                        h.get("token")
+                            .and_then(Value::as_str)
+                            .filter(|t| !t.is_empty())
+                            .map(str::to_owned),
+                    ))
+                }
+            }
+        };
+
+        Ok((
+            NotificationFields {
+                severity_min,
+                local_log,
+                telegram,
+                herald,
+            },
+            current,
+        ))
     }
 
     /// Re-reads the config file from disk. Settings edits land in the file
@@ -522,6 +642,13 @@ impl EngineIpc {
             self.write_resource_fields(&fields, &mut applied, &mut skipped)?;
         }
 
+        // Notification section: the canonical panel-model section replaces
+        // the whole [notification] table (prototype semantics, stated in
+        // the review's 通知规则 row).
+        if let Some(section) = params.get("notification").filter(|v| v.is_object()) {
+            self.write_notification_section(section, &mut applied)?;
+        }
+
         // The consequence the panel shows (服务重启提示): restart through
         // the platform controller when one supervises us; a foreground
         // process honestly reports "written, restart pending".
@@ -589,6 +716,127 @@ impl EngineIpc {
         }
         let resource_only = json!({ "resource": params["resource"].clone() });
         self.settings_apply(&resource_only)
+    }
+
+    /// Notification-only apply (the notifications page footer): identical
+    /// chain, restricted to the notification section.
+    fn notifications_apply(&self, params: &Value) -> Result<Value, String> {
+        if params
+            .get("notification")
+            .filter(|v| v.is_object())
+            .is_none()
+        {
+            return Err("missing params.notification".to_string());
+        }
+        let notification_only = json!({ "notification": params["notification"].clone() });
+        self.settings_apply(&notification_only)
+    }
+
+    /// Persists the canonical panel-model `[notification]` section: one
+    /// catch-all rule at the chosen severity plus the channels the form
+    /// configured. The previous section survives in the `.toml.bak`
+    /// backup; tokens land in the config file like any hand-edited channel.
+    fn write_notification_section(
+        &self,
+        section: &Value,
+        applied: &mut Vec<String>,
+    ) -> Result<(), String> {
+        use toml_edit::{value, Array, Item, Table};
+
+        let (fields, current) = self.notification_fields(section)?;
+        let telegram_changed = fields.telegram.is_some() != current.telegram_present;
+        let herald_changed = fields.herald.is_some() != current.herald_present;
+        if fields.severity_min == current.severity_min
+            && fields.local_log == current.local_log
+            && !telegram_changed
+            && !herald_changed
+        {
+            return Ok(());
+        }
+
+        let mut channel_names = Array::new();
+        if fields.local_log {
+            channel_names.push("local-log");
+        }
+        if fields.telegram.is_some() {
+            channel_names.push("telegram");
+        }
+        if fields.herald.is_some() {
+            channel_names.push("herald");
+        }
+
+        apply_config_edit(&self.ctx.config_path, |doc| {
+            doc.remove("notification");
+            doc["notification"] = toml_edit::table();
+            let mut rule = Table::new();
+            rule["id"] = value("panel");
+            rule["severity_min"] = value(fields.severity_min.as_str());
+            rule["channels"] = value(channel_names.clone());
+            rule["log"] = value(fields.local_log);
+            let mut rules = toml_edit::ArrayOfTables::new();
+            rules.push(rule);
+            doc["notification"]["rules"] = Item::ArrayOfTables(rules);
+            doc["notification"]["channels"] = toml_edit::table();
+            if fields.local_log {
+                doc["notification"]["channels"]["local-log"] = toml_edit::table();
+                doc["notification"]["channels"]["local-log"]["type"] = value("local-log");
+                doc["notification"]["channels"]["local-log"]["enabled"] = value(true);
+            }
+            if let Some((token, chat)) = &fields.telegram {
+                doc["notification"]["channels"]["telegram"] = toml_edit::table();
+                doc["notification"]["channels"]["telegram"]["type"] = value("telegram");
+                doc["notification"]["channels"]["telegram"]["bot_token"] = value(token);
+                doc["notification"]["channels"]["telegram"]["chat_id"] = value(chat);
+            }
+            if let Some((url, app, token)) = &fields.herald {
+                doc["notification"]["channels"]["herald"] = toml_edit::table();
+                doc["notification"]["channels"]["herald"]["type"] = value("herald");
+                doc["notification"]["channels"]["herald"]["base_url"] = value(url);
+                doc["notification"]["channels"]["herald"]["app"] = value(app);
+                if let Some(token) = token {
+                    doc["notification"]["channels"]["herald"]["token"] = value(token);
+                }
+            }
+            Ok(())
+        })?;
+
+        if fields.severity_min != current.severity_min {
+            applied.push(format!(
+                "最低通知级别 → {}",
+                severity_label(fields.severity_min.as_str())
+            ));
+        }
+        if fields.local_log != current.local_log {
+            applied.push(format!(
+                "本地日志 → {}",
+                if fields.local_log { "开启" } else { "关闭" }
+            ));
+        }
+        if telegram_changed {
+            applied.push(format!(
+                "Telegram → {}",
+                if fields.telegram.is_some() {
+                    "已配置"
+                } else {
+                    "未配置"
+                }
+            ));
+        }
+        if herald_changed {
+            applied.push(format!(
+                "Herald → {}",
+                if fields.herald.is_some() {
+                    "已配置"
+                } else {
+                    "未配置"
+                }
+            ));
+        }
+        applied.push(format!(
+            "通知规则 → 面板覆盖（1 条规则，{} 个渠道）",
+            channel_names.iter().count()
+        ));
+        Ok(())
     }
 
     /// Persists a resource candidate into the matching `[[resources]]`
@@ -739,6 +987,10 @@ impl EngineIpc {
                 })
             })
             .collect();
+        // The prototype form's current values: chat ids and URLs are not
+        // credentials and pre-fill the form; tokens come back as presence
+        // flags only (预览不会显示令牌, per the prototype footer).
+        let current = notification_current(&self.ctx.config);
         json!({
             // 运行参数 badge semantics: the desktop panel reads the TOML
             // notification section; the LuCI override is an OpenWrt face
@@ -746,6 +998,40 @@ impl EngineIpc {
             "source": "TOML",
             "channels": channels,
             "rules": rules,
+            "form": {
+                "severity_min": current.severity_min.as_str(),
+                "local_log": current.local_log,
+                "telegram": current.telegram_present.then(|| json!({
+                    "chat_id": notification
+                        .channel("telegram")
+                        .and_then(|c| match c {
+                            ChannelConfig::Telegram(t) => Some(t.chat_id.clone()),
+                            _ => None,
+                        })
+                        .unwrap_or_default(),
+                    "token_present": true,
+                })),
+                "herald": current.herald_present.then(|| json!({
+                    "base_url": notification
+                        .channel("herald")
+                        .and_then(|c| match c {
+                            ChannelConfig::Herald(h) => Some(h.base_url.clone()),
+                            _ => None,
+                        })
+                        .unwrap_or_default(),
+                    "app": notification
+                        .channel("herald")
+                        .and_then(|c| match c {
+                            ChannelConfig::Herald(h) => Some(h.app.clone()),
+                            _ => None,
+                        })
+                        .unwrap_or_else(|| "custos".to_owned()),
+                    "token_present": notification
+                        .channel("herald")
+                        .is_some_and(|c| matches!(c, ChannelConfig::Herald(h) if h.token.is_some())),
+                })),
+            },
+            "rules_count": current.rules_count,
         })
     }
 }
@@ -767,6 +1053,95 @@ fn dep_display(config: &ValidatedConfig, id: &str) -> String {
         .resource(&ResourceId::new(id))
         .map(|t| t.display_name.clone())
         .unwrap_or_else(|| id.to_owned())
+}
+
+/// Baseline notification facts from the validated config: the catch-all
+/// rule's severity (the page's 最低通知级别), whether a local-log channel
+/// is enabled, and which of the prototype-form channels exist.
+fn notification_current(config: &ValidatedConfig) -> NotificationCurrent {
+    let notification = &config.notification;
+    let severity_min = notification
+        .rules
+        .iter()
+        .find(|rule| rule.event.is_none() && rule.resource.is_none())
+        .map(|rule| rule.severity_min)
+        .unwrap_or(Severity::Info);
+    let local_log = notification
+        .channel("local-log")
+        .is_some_and(|channel| matches!(channel, ChannelConfig::LocalLog { enabled: true }));
+    NotificationCurrent {
+        severity_min,
+        local_log,
+        telegram_present: notification.channel("telegram").is_some(),
+        herald_present: notification.channel("herald").is_some(),
+        rules_count: notification.rules.len(),
+    }
+}
+
+/// Severity wire name → the notifications-page select label (prototype
+/// copy, same order as the prototype's options).
+fn severity_label(name: &str) -> &'static str {
+    match name {
+        "critical" => "仅严重",
+        "warning" => "警告及以上",
+        _ => "信息及以上",
+    }
+}
+
+/// Review rows for one notification candidate plus the preflight verdict.
+/// Copy follows the prototype's notifications page (pair checks reuse its
+/// field captions verbatim); tokens never appear in any row — presence
+/// only (已配置/未配置).
+fn notification_review_rows(
+    fields: &NotificationFields,
+    current: &NotificationCurrent,
+) -> (Vec<Value>, Option<String>) {
+    let mut problem: Option<String> = None;
+    if fields.telegram.is_none() && fields.herald.is_none() && !fields.local_log {
+        // 打开并至少启用一个有效渠道后… — none enabled is a no-op apply.
+        problem = Some("至少启用一个有效通知渠道。".to_string());
+    }
+
+    let mut rows = Vec::new();
+    if fields.severity_min != current.severity_min {
+        rows.push(json!({
+            "setting": "最低通知级别",
+            "current": severity_label(current.severity_min.as_str()),
+            "proposed": severity_label(fields.severity_min.as_str()),
+        }));
+    }
+    if fields.local_log != current.local_log {
+        rows.push(json!({
+            "setting": "本地日志",
+            "current": if current.local_log { "开启" } else { "关闭" },
+            "proposed": if fields.local_log { "开启" } else { "关闭" },
+        }));
+    }
+    if fields.telegram.is_some() != current.telegram_present {
+        rows.push(json!({
+            "setting": "Telegram",
+            "current": if current.telegram_present { "已配置" } else { "未配置" },
+            "proposed": if fields.telegram.is_some() { "已配置" } else { "未配置" },
+        }));
+    }
+    if fields.herald.is_some() != current.herald_present {
+        rows.push(json!({
+            "setting": "Herald",
+            "current": if current.herald_present { "已配置" } else { "未配置" },
+            "proposed": if fields.herald.is_some() { "已配置" } else { "未配置" },
+        }));
+    }
+    // The panel section REPLACES the whole [notification] table (prototype
+    // semantics); say so whenever any row is pending so the review shows
+    // what happens to existing rules.
+    if !rows.is_empty() {
+        rows.push(json!({
+            "setting": "通知规则",
+            "current": format!("{} 条规则", current.rules_count),
+            "proposed": "面板覆盖（1 条规则）",
+        }));
+    }
+    (rows, problem)
 }
 
 /// Persists `[service].interval_ms` into the config TOML via the shared
@@ -1331,5 +1706,203 @@ mod tests {
             )
             .expect_err("resource-only method must reject service-only body");
         assert_eq!(err, "missing params.resource");
+    }
+
+    #[test]
+    fn notify_get_exposes_form_facts_without_tokens() {
+        let config = Scratch::new("notify-cfg");
+        let db = Scratch::new("notify-db");
+        let ipc = handler_with(&config, &db);
+
+        let reply = ipc.handle("notify.get", &json!({})).expect("notify runs");
+        // DEMO_CONFIG has no [notification]: the form baseline is the
+        // engine defaults (info, no channels).
+        assert_eq!(reply["form"]["severity_min"], "info");
+        assert_eq!(reply["form"]["local_log"], false);
+        assert_eq!(reply["form"]["telegram"], Value::Null);
+        assert_eq!(reply["form"]["herald"], Value::Null);
+        assert_eq!(reply["rules_count"], 0);
+        // No token-shaped string anywhere in the reply.
+        assert!(!reply.to_string().contains("bot_token"));
+    }
+
+    #[test]
+    fn notification_diff_lists_changes_and_pair_problems() {
+        let config = Scratch::new("notify-diff-cfg");
+        let db = Scratch::new("notify-diff-db");
+        let ipc = handler_with(&config, &db);
+
+        // Full candidate: severity + local log + telegram pair.
+        let (rows, valid, problem) = ipc
+            .candidate_review(&json!({
+                "notification": {
+                    "severity_min": "warning",
+                    "local_log": true,
+                    "telegram": {"token": "123456:AAA", "chat_id": "-100123"},
+                }
+            }))
+            .expect("review runs");
+        assert!(valid);
+        assert_eq!(problem, None);
+        let pairs: Vec<(String, String, String)> = rows
+            .iter()
+            .map(|r| {
+                (
+                    r["setting"].as_str().unwrap().to_owned(),
+                    r["current"].as_str().unwrap().to_owned(),
+                    r["proposed"].as_str().unwrap().to_owned(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            pairs,
+            vec![
+                (
+                    "最低通知级别".into(),
+                    "信息及以上".into(),
+                    "警告及以上".into()
+                ),
+                ("本地日志".into(), "关闭".into(), "开启".into()),
+                ("Telegram".into(), "未配置".into(), "已配置".into()),
+                (
+                    "通知规则".into(),
+                    "0 条规则".into(),
+                    "面板覆盖（1 条规则）".into()
+                ),
+            ]
+        );
+
+        // Half a telegram pair is the prototype's field caption verbatim.
+        let (_, valid, problem) = ipc
+            .candidate_review(&json!({
+                "notification": {
+                    "local_log": true,
+                    "telegram": {"token": "123456:AAA", "chat_id": ""},
+                }
+            }))
+            .expect("review runs");
+        assert!(!valid);
+        assert_eq!(
+            problem.as_deref(),
+            Some("同时填写机器人令牌和接收会话 ID。")
+        );
+
+        // Herald half pair mirrors it.
+        let (_, valid, problem) = ipc
+            .candidate_review(&json!({
+                "notification": {
+                    "local_log": true,
+                    "herald": {"base_url": "http://127.0.0.1:8080", "app": ""},
+                }
+            }))
+            .expect("review runs");
+        assert!(!valid);
+        assert_eq!(problem.as_deref(), Some("填写 Herald 服务地址和应用 ID。"));
+
+        // No channel at all: nothing to apply.
+        let (_, valid, problem) = ipc
+            .candidate_review(&json!({
+                "notification": {"severity_min": "critical"},
+            }))
+            .expect("review runs");
+        assert!(!valid);
+        assert_eq!(problem.as_deref(), Some("至少启用一个有效通知渠道。"));
+
+        // Invalid severity name.
+        let (_, valid, problem) = ipc
+            .candidate_review(&json!({
+                "notification": {"severity_min": "loudest", "local_log": true},
+            }))
+            .expect("review runs");
+        assert!(!valid);
+        assert_eq!(problem.as_deref(), Some("最低通知级别无效。"));
+    }
+
+    #[test]
+    fn notification_apply_replaces_section_and_preserves_comments() {
+        let config = Scratch::new("notify-apply-cfg");
+        let db = Scratch::new("notify-apply-db");
+        let ipc = handler_with(&config, &db);
+        let original = std::fs::read_to_string(config.path()).unwrap();
+
+        let reply = ipc
+            .handle(
+                "notifications.apply",
+                &json!({
+                    "notification": {
+                        "severity_min": "warning",
+                        "local_log": true,
+                        "telegram": {"token": "123456:AAA", "chat_id": "-100123"},
+                    }
+                }),
+            )
+            .expect("apply runs");
+        let applied: Vec<String> = reply["applied"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap().to_owned())
+            .collect();
+        assert!(applied.contains(&"Telegram → 已配置".to_owned()));
+        assert!(applied
+            .iter()
+            .any(|line| line.starts_with("通知规则 → 面板覆盖（1 条规则，2 个渠道）")));
+        assert!(reply["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("已写入 · 未检测到服务管理器"));
+
+        let updated = std::fs::read_to_string(config.path()).unwrap();
+        assert!(
+            updated.starts_with("# demo supervision config"),
+            "user comment survived"
+        );
+        assert!(updated.contains("[[notification.rules]]"));
+        assert!(updated.contains("severity_min = \"warning\""));
+        assert!(updated.contains("[notification.channels.telegram]"));
+        assert!(updated.contains("bot_token = \"123456:AAA\""));
+        assert!(updated.contains("chat_id = \"-100123\""));
+        // Written candidate re-validates through the real parser and the
+        // running config now carries the panel rule + telegram channel.
+        let reloaded = custos_config::load(&updated).expect("written config loads");
+        assert!(reloaded.notification.channel("telegram").is_some());
+        assert_eq!(reloaded.notification.rules.len(), 1);
+        assert_eq!(
+            reloaded.notification.rules[0].severity_min,
+            Severity::Warning
+        );
+        let backup = config.path().with_extension("toml.bak");
+        assert_eq!(std::fs::read_to_string(&backup).unwrap(), original);
+        std::fs::remove_file(&backup).ok();
+
+        // Second apply with the same candidate is a no-op (disk baseline).
+        let reply = ipc
+            .handle(
+                "notifications.apply",
+                &json!({
+                    "notification": {
+                        "severity_min": "warning",
+                        "local_log": true,
+                        "telegram": {"token": "123456:AAA", "chat_id": "-100123"},
+                    }
+                }),
+            )
+            .expect("apply runs");
+        assert!(reply["applied"].as_array().unwrap().is_empty());
+        assert_eq!(reply["message"], "当前没有改动");
+    }
+
+    #[test]
+    fn notifications_apply_rejects_missing_section() {
+        let config = Scratch::new("notify-only-cfg");
+        let db = Scratch::new("notify-only-db");
+        let ipc = handler_with(&config, &db);
+        let err = ipc
+            .handle(
+                "notifications.apply",
+                &json!({"resource": {"id": "worker", "interval_sec": 6.0}}),
+            )
+            .expect_err("notification-only method must reject other bodies");
+        assert_eq!(err, "missing params.notification");
     }
 }
