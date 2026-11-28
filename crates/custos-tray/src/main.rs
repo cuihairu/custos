@@ -27,6 +27,7 @@ fn main() {
     let parsed = parse_args(&args);
     let db_path = parsed.db_path;
     let config_path = parsed.config_path;
+    let panel = parsed.panel;
     let console = parsed.console;
     let parse_error = parsed.parse_error;
     let wants_help = parsed.wants_help;
@@ -41,7 +42,8 @@ fn main() {
         std::process::exit(2);
     }
     if wants_help {
-        let usage = "custos-tray [--db PATH] [--config PATH] [--console CMD ARGS...]";
+        let usage =
+            "custos-tray [--db PATH] [--config PATH] [--panel CMD ARGS...] [--console CMD ARGS...]";
         tracing::info!(target: "custos::tray", "{usage}");
         println!("{usage}");
         return;
@@ -51,12 +53,12 @@ fn main() {
     // compiles for CI but the binary exits with a clear message.
     #[cfg(not(any(windows, target_os = "macos")))]
     {
-        let _ = (db_path, config_path, console);
+        let _ = (db_path, config_path, panel, console);
         eprintln!("custos-tray: desktop tray requires Windows or macOS");
         std::process::exit(2);
     }
     #[cfg(any(windows, target_os = "macos"))]
-    run(db_path, config_path, console);
+    run(db_path, config_path, panel, console);
 }
 
 /// Parsed command-line arguments for the tray companion.
@@ -64,6 +66,7 @@ fn main() {
 struct ParsedArgs {
     db_path: String,
     config_path: String,
+    panel: Vec<String>,
     console: Vec<String>,
     parse_error: Option<String>,
     wants_help: bool,
@@ -101,6 +104,11 @@ fn parse_args(args: &[String]) -> ParsedArgs {
                     i = args.len();
                 }
             },
+            "--panel" => {
+                // Everything after --panel is the command (spawned detached).
+                parsed.panel = args[i + 1..].to_vec();
+                i = args.len();
+            }
             "--console" => {
                 // Everything after --console is the command (run in a new window).
                 parsed.console = args[i + 1..].to_vec();
@@ -134,7 +142,7 @@ fn shell_quote(value: &str) -> String {
 
 /// Builds the health source over the store and hands control to the driver.
 #[cfg(any(windows, target_os = "macos"))]
-fn run(db_path: String, config_path: String, console: Vec<String>) {
+fn run(db_path: String, config_path: String, panel: Vec<String>, console: Vec<String>) {
     let store = custos_store::Store::open(&db_path).unwrap_or_else(|e| {
         tracing::error!(target: "custos::tray", error = %e, "cannot open database");
         eprintln!("error: cannot open database {db_path}: {e}");
@@ -162,8 +170,19 @@ fn run(db_path: String, config_path: String, console: Vec<String>) {
     } else {
         console
     };
+    let panel_command = if panel.is_empty() {
+        default_panel_command()
+    } else {
+        panel
+    };
 
-    let options = TrayOptions::new(health_source, &config_path, console_command, &db_path);
+    let options = TrayOptions::new(
+        health_source,
+        &config_path,
+        panel_command,
+        console_command,
+        &db_path,
+    );
     if let Err(err) = custos_tray::driver::run(options) {
         tracing::error!(target: "custos::tray", error = %err, "tray exited with an error");
         eprintln!("custos-tray: {err}");
@@ -221,6 +240,28 @@ fn macos_console_script(status_args: &[String]) -> String {
         "tell application \"Terminal\" to do script {}",
         apple_quote(&script)
     )
+}
+
+/// "open settings panel" default: the `custos-panel` executable sitting next
+/// to the tray binary (same install directory), falling back to the bare
+/// name on PATH when no sibling exists.
+#[allow(dead_code)]
+fn panel_command_near(exe: &std::path::Path) -> Vec<String> {
+    let name = if cfg!(windows) {
+        "custos-panel.exe"
+    } else {
+        "custos-panel"
+    };
+    match exe.parent().map(|dir| dir.join(name)) {
+        Some(path) if path.is_file() => vec![path.display().to_string()],
+        _ => vec![name.to_owned()],
+    }
+}
+
+/// Resolves the default panel command against the running tray binary.
+#[cfg(any(windows, target_os = "macos"))]
+fn default_panel_command() -> Vec<String> {
+    panel_command_near(&std::env::current_exe().unwrap_or_default())
 }
 
 /// Where the file-based tracing writer ended up after writer selection.
@@ -539,6 +580,56 @@ mod tests {
         assert_eq!(
             parsed.console,
             vec![s("custos"), s("status"), s("--db"), s("unparsed.db")]
+        );
+    }
+
+    #[test]
+    fn parse_args_panel_consumes_the_rest() {
+        let parsed = parse_args(&[s("--panel"), s("custos-panel")]);
+        assert_eq!(parsed.panel, vec![s("custos-panel")]);
+        assert!(parsed.console.is_empty());
+        assert!(parsed.parse_error.is_none());
+    }
+
+    #[test]
+    fn panel_command_prefers_the_sibling_binary() {
+        // The tray exe's directory holding custos-panel resolves to that
+        // sibling (same install tree, no PATH dependence).
+        let dir = unique_dir("panel-sib");
+        std::fs::create_dir_all(&dir).expect("create dir");
+        let exe = dir.join("custos-tray.exe");
+        std::fs::write(&exe, b"").expect("write exe stand-in");
+        let panel_name = if cfg!(windows) {
+            "custos-panel.exe"
+        } else {
+            "custos-panel"
+        };
+        std::fs::write(dir.join(panel_name), b"").expect("write panel stand-in");
+        assert_eq!(
+            panel_command_near(&exe),
+            vec![dir.join(panel_name).display().to_string()]
+        );
+    }
+
+    #[test]
+    fn panel_command_falls_back_to_the_bare_name() {
+        // No sibling in the exe's directory: the bare name goes through
+        // PATH lookup at spawn time.
+        let dir = unique_dir("panel-empty");
+        std::fs::create_dir_all(&dir).expect("create dir");
+        let exe = dir.join("custos-tray.exe");
+        let resolved = panel_command_near(&exe);
+        assert_eq!(resolved.len(), 1);
+        assert!(resolved[0].ends_with("custos-panel") || resolved[0].ends_with("custos-panel.exe"));
+        assert_eq!(
+            resolved[0],
+            resolved[0]
+                .split('/')
+                .next_back()
+                .unwrap()
+                .split('\\')
+                .next_back()
+                .unwrap()
         );
     }
 

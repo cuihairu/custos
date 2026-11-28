@@ -24,8 +24,11 @@ pub struct TrayOptions {
     pub health_source: Box<dyn FnMut() -> HealthSummary + Send>,
     /// Where the pulse switch persists (§9.3 settings persistence).
     pub config_path: std::path::PathBuf,
+    /// What the "open settings panel" menu item runs (the GUI settings
+    /// panel binary).
+    pub panel_command: Vec<String>,
     /// What the "open console" menu item runs (the binary spawns a platform
-    /// terminal).
+    /// terminal; kept as the CLI fallback next to the panel).
     pub console_command: Vec<String>,
     /// Tracing label for the poller.
     pub db_label: String,
@@ -35,12 +38,14 @@ impl TrayOptions {
     pub fn new(
         health_source: Box<dyn FnMut() -> HealthSummary + Send>,
         config_path: impl Into<std::path::PathBuf>,
+        panel_command: Vec<String>,
         console_command: Vec<String>,
         db_label: impl Into<String>,
     ) -> Self {
         Self {
             health_source,
             config_path: config_path.into(),
+            panel_command,
             console_command,
             db_label: db_label.into(),
         }
@@ -48,10 +53,11 @@ impl TrayOptions {
 }
 
 /// Menu item ids (§9.3 right-click menu: status overview / animation toggle
-/// / open console / quit).
+/// / open settings panel / open console / quit).
 mod menu_id {
     pub const SUMMARY: &str = "custos.tray.summary";
     pub const PULSE: &str = "custos.tray.pulse";
+    pub const PANEL: &str = "custos.tray.panel";
     pub const CONSOLE: &str = "custos.tray.console";
     pub const QUIT: &str = "custos.tray.quit";
 }
@@ -83,12 +89,14 @@ pub fn run(mut options: TrayOptions) -> Result<(), String> {
         config.pulse_animation,
         None,
     );
+    let panel_item = MenuItem::with_id(menu_id::PANEL, "打开设置面板", true, None);
     let console_item = MenuItem::with_id(menu_id::CONSOLE, "打开控制台", true, None);
     let quit_item = MenuItem::with_id(menu_id::QUIT, "退出", true, None);
     let menu = Menu::new();
     menu.append(&summary_item)
         .and_then(|_| menu.append(&PredefinedMenuItem::separator()))
         .and_then(|_| menu.append(&pulse_item))
+        .and_then(|_| menu.append(&panel_item))
         .and_then(|_| menu.append(&console_item))
         .and_then(|_| menu.append(&PredefinedMenuItem::separator()))
         .and_then(|_| menu.append(&quit_item))
@@ -182,11 +190,18 @@ pub fn run(mut options: TrayOptions) -> Result<(), String> {
                         tray.set_icon(Some(frame)).ok();
                     }
                 }
+                menu_id::PANEL => {
+                    if options.panel_command.is_empty() {
+                        tracing::warn!(target: "custos::tray", "panel command not configured");
+                    } else {
+                        spawn_detached(&options.panel_command);
+                    }
+                }
                 menu_id::CONSOLE => {
                     if options.console_command.is_empty() {
                         tracing::warn!(target: "custos::tray", "console command not configured");
                     } else {
-                        spawn_console(&options.console_command);
+                        spawn_detached(&options.console_command);
                     }
                 }
                 menu_id::QUIT => {
@@ -312,14 +327,14 @@ fn summary_line(status: TrayStatus, summary: &HealthSummary) -> String {
 /// full platform-appropriate invocation — this layer must not re-wrap it
 /// (the old Windows path double-wrapped `cmd /C start` and the old macOS
 /// path discarded the command and opened an empty Terminal).
-fn spawn_console(command: &[String]) {
+fn spawn_detached(command: &[String]) {
     use std::process::Command;
     let program = &command[0];
     let args: Vec<&str> = command[1..].iter().map(String::as_str).collect();
     match Command::new(program).args(&args).spawn() {
-        Ok(_) => tracing::info!(target: "custos::tray", program = %program, "console opened"),
+        Ok(_) => tracing::info!(target: "custos::tray", program = %program, "launched"),
         Err(err) => {
-            tracing::warn!(target: "custos::tray", program = %program, error = %err, "console open failed")
+            tracing::warn!(target: "custos::tray", program = %program, error = %err, "launch failed")
         }
     }
 }
