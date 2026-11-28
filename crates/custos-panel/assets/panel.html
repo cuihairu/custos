@@ -506,9 +506,9 @@ for(const id of ['res-name','depends','resource-interval','timeout']){
 async function reviewResources(){
   origin='resources';
   const id=$('res-id').value.trim();
-  // The prototype's review-page description is the resources-page copy;
-  // the service flow rewrites it, this flow restores it verbatim.
-  $('review-desc').textContent='预览监控资源的更改，以及对正在运行的服务的影响。';
+  // The prototype JS rewrites the review description per origin on every
+  // review entry (预览「…」的改动及重启影响。); all three origins follow it.
+  $('review-desc').textContent='预览「监控资源」的改动及重启影响。';
   if(!id){
     $('preflight').className='note error';
     $('preflight').textContent='校验失败 · 请先在列表中选择要编辑的资源。';
