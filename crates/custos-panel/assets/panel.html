@@ -32,11 +32,18 @@
       engine (e.g. process) instead of the prototype's demo option list
   14. resource deps  the depends select lists this resource's real
       dependencies (or stays disabled when the edge is not engine-writable)
+  15. notify override 面板覆盖 off = the panel does not manage the
+      notification section: review diffs an empty candidate (zero rows,
+      nothing to apply). On = the form replaces the whole [notification]
+      TOML section (canonical panel rule + configured channels)
+  16. notify facts   the 当前谁在生效 note carries live notify.get facts
+      (rule count); the source badge maps the engine's TOML answer; tokens
+      never round-trip — presence flags only, per the prototype footer
 
-  Resources editor (step 5) now renders live engine data (resources.list)
-  and the two-phase apply goes through resources.diff/apply against the
-  TOML file; notifications overrides (step 6) still render prototype
-  sample data and its review button intentionally does nothing yet.
+  Resources editor (step 5) renders live engine data (resources.list) and
+  the two-phase apply goes through resources.diff/apply; the notifications
+  page (step 6) reads notify.get and goes through notifications.diff/apply
+  the same way.
 -->
 <html lang="zh-CN">
 <head>
@@ -154,7 +161,7 @@ mark{background:none;color:var(--accent);font-weight:700}
 <div class="field"><div><b>Telegram</b><small>同时填写机器人令牌和接收会话 ID。</small></div><button data-override id="telegram-button" disabled>配置</button></div>
 <div id="telegram-fields" class="field" hidden><div class="gridform"><label>机器人令牌<input type="password" id="telegram-token" autocomplete="off"></label><label>接收会话 ID<input id="telegram-chat"></label></div></div>
 <div class="field"><div><b>Herald</b><small>配置服务地址、应用 ID 和可选令牌。</small></div><button data-override id="herald-button" disabled>配置</button></div>
-<div id="herald-fields" class="field" hidden><div class="gridform"><label>服务地址<input id="herald-url"></label><label>应用 ID<input id="herald-app" value="custos"></label><label>令牌<input type="password" autocomplete="off"></label></div></div>
+<div id="herald-fields" class="field" hidden><div class="gridform"><label>服务地址<input id="herald-url"></label><label>应用 ID<input id="herald-app" value="custos"></label><label>令牌<input type="password" id="herald-token" autocomplete="off"></label></div></div>
 </div></div><div><h2>当前谁在生效</h2><div class="note" id="notify-note">当前使用监控文件中的 <code>[notification]</code>。可以关闭面板覆盖并继续使用已有规则。</div></div></section>
 <div class="footer"><small>应用时重启服务以重新读取通知规则。预览不会显示令牌。</small><button class="primary" data-review="notifications">查看改动并应用</button></div>
 </article>
@@ -190,6 +197,7 @@ function go(view){
   window.scrollTo(0,0);
   if(view==='service')refreshService();
   if(view==='resources')refreshResources();
+  if(view==='notifications')refreshNotifications();
 }
 all('[data-go]').forEach(button=>button.addEventListener('click',()=>go(button.dataset.go)));
 
@@ -309,31 +317,53 @@ all('[data-review]').forEach(button=>button.addEventListener('click',()=>{
 }));
 $('back-review').addEventListener('click',()=>go(origin));
 $('simulate-error').addEventListener('click',async()=>{
-  // Failure rehearsal with a REAL verdict: an invalid candidate (zero
-  // interval) through the same settings.diff path.
-  try{
-    const diff=await call('settings.diff',{service:{
-      enabled:$('enabled').checked,
-      interval_sec:0,
-      config_path:$('config').value,
-      db_path:$('database').value,
-    }});
-    renderReview(diff);
-  }catch(e){
+  // Failure rehearsal with a REAL verdict, routed by origin like apply:
+  // zero probe interval for resources, a half-filled Telegram pair for
+  // notifications, zero engine interval for service.
+  const fail=(message)=>{
     $('preflight').className='note error';
-    $('preflight').textContent='校验失败 · '+e.message;
-  }
+    $('preflight').textContent='校验失败 · '+message;
+  };
+  $('apply').disabled=true;
+  try{
+    if(origin==='resources'){
+      const id=$('res-id').value.trim();
+      if(!id){fail('请先在列表中选择要编辑的资源。');return;}
+      renderReview(await call('resources.diff',{resource:{
+        id,
+        display_name:$('res-name').value,
+        depends_on:$('depends').disabled?undefined:$('depends').value,
+        interval_sec:0,
+        timeout_sec:+$('timeout').value,
+      }}));
+    }else if(origin==='notifications'){
+      renderReview(await call('notifications.diff',{notification:{
+        severity_min:severityWire[$('severity').selectedIndex],
+        local_log:$('local-log').checked,
+        telegram:{token:'rehearsal-broken-token',chat_id:''},
+      }}));
+    }else{
+      renderReview(await call('settings.diff',{service:{
+        enabled:$('enabled').checked,
+        interval_sec:0,
+        config_path:$('config').value,
+        db_path:$('database').value,
+      }}));
+    }
+  }catch(e){fail(e.message);}
   $('apply').disabled=true;
 });
 $('apply').addEventListener('click',async()=>{
   $('apply').disabled=true;
   try{
-    // Route by origin: the resources page goes through resources.apply
-    // (resource-only method; a service section can not ride along).
-    const method=origin==='resources'?'resources.apply':'settings.apply';
+    // Route by origin: resources and notifications have their own apply
+    // methods (section-only; a service section can not ride along).
+    const method=origin==='resources'?'resources.apply':origin==='notifications'?'notifications.apply':'settings.apply';
     const result=await call(method,candidate);
     $('apply-result').textContent=result.message;
-    if(origin==='resources'){resourcesDirty=false;}else{serviceDirty=false;}
+    if(origin==='resources'){resourcesDirty=false;}
+    else if(origin==='notifications'){notifyDirty=false;}
+    else{serviceDirty=false;}
     // The apply outcome text is the real engine answer (重启中/停止/未检测
     // 到服务管理器); the liveness poll reflects the restart shortly after.
   }catch(e){
@@ -510,7 +540,57 @@ async function reviewResources(){
 all('[data-review]').forEach(button=>button.addEventListener('click',()=>{
   if(button.dataset.review==='service')reviewService();
   if(button.dataset.review==='resources')reviewResources();
+  if(button.dataset.review==='notifications')reviewNotifications();
 }));
+
+// Notifications page: live engine data (notify.get), two-phase apply
+// through notifications.diff/apply. Tokens never round-trip — the engine
+// answers presence flags only and the form sends them once, on apply.
+let notifyDirty=false;
+for(const id of ['override','severity','local-log','telegram-token','telegram-chat','herald-url','herald-app','herald-token']){
+  $(id).addEventListener('input',()=>{notifyDirty=true;});
+  $(id).addEventListener('change',()=>{notifyDirty=true;});
+}
+// Prototype select order is 警告及以上/信息及以上/仅严重 (warning/info/critical).
+const severityWire=['warning','info','critical'];
+let notifyBaseline={severity_min:'info',local_log:false,telegram:null,herald:null};
+async function refreshNotifications(){
+  if(notifyDirty)return;
+  try{
+    const result=await call('notify.get',{});
+    const form=result.form;
+    notifyBaseline=form;
+    const index=severityWire.indexOf(form.severity_min);
+    $('severity').selectedIndex=index<0?0:index;
+    $('local-log').checked=form.local_log;
+    if(form.telegram){
+      $('telegram-chat').value=form.telegram.chat_id||'';
+      $('telegram-token').value='';
+      $('telegram-fields').hidden=false;
+    }else{
+      $('telegram-chat').value='';
+      $('telegram-token').value='';
+      $('telegram-fields').hidden=true;
+    }
+    if(form.herald){
+      $('herald-url').value=form.herald.base_url||'';
+      $('herald-app').value=form.herald.app||'custos';
+      $('herald-token').value='';
+      $('herald-fields').hidden=false;
+    }else{
+      $('herald-url').value='';
+      $('herald-app').value='custos';
+      $('herald-token').value='';
+      $('herald-fields').hidden=true;
+    }
+    $('notify-source').textContent=result.source==='TOML'?'跟随 TOML':result.source;
+    // Prototype copy with the live rule count appended (data-driven value,
+    // documented adaptation 16).
+    const count=result.rules_count;
+    $('notify-note').textContent='当前使用监控文件中的 [notification] 配置。'+(count?('监控文件当前有 '+count+' 条通知规则。'):'监控文件当前没有通知规则。');
+    setLive(true);
+  }catch(e){setLive(false);}
+}
 $('override').addEventListener('change',()=>{
   const enabled=$('override').checked;
   $('notify-source').textContent=enabled?'面板覆盖':'跟随 TOML';
@@ -520,6 +600,40 @@ $('override').addEventListener('change',()=>{
 });
 for(const name of ['telegram','herald']){
   $(name+'-button').addEventListener('click',()=>$(name+'-fields').hidden=!$(name+'-fields').hidden);
+}
+async function reviewNotifications(){
+  origin='notifications';
+  $('review-desc').textContent='预览「通知设置」的改动及重启影响。';
+  if(!$('override').checked){
+    // Override off: the panel does not manage the section. An empty
+    // candidate diffs to zero rows — nothing the panel would write
+    // (documented adaptation 15).
+    candidate={};
+  }else{
+    candidate={notification:{
+      severity_min:severityWire[$('severity').selectedIndex],
+      local_log:$('local-log').checked,
+      // A channel object rides along only when one of its fields is
+      // filled; half-filled pairs come back as the prototype's caption
+      // verbatim from the engine's pair check.
+      telegram:($('telegram-token').value.trim()||$('telegram-chat').value.trim())
+        ?{token:$('telegram-token').value.trim(),chat_id:$('telegram-chat').value.trim()}
+        :undefined,
+      herald:($('herald-url').value.trim()||($('herald-app').value.trim()&&$('herald-app').value.trim()!=='custos')||$('herald-token').value.trim())
+        ?{base_url:$('herald-url').value.trim(),app:$('herald-app').value.trim(),token:$('herald-token').value.trim()||undefined}
+        :undefined,
+    }};
+  }
+  try{
+    const diff=await call('notifications.diff',candidate);
+    renderReview(diff);
+  }catch(e){
+    $('preflight').className='note error';
+    $('preflight').textContent='校验失败 · '+e.message;
+    $('diff').replaceChildren();
+    $('apply').disabled=true;
+  }
+  go('review');
 }
 
 const view=new URLSearchParams(location.search).get('view');
