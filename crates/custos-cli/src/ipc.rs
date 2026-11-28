@@ -94,6 +94,17 @@ struct NotificationCurrent {
     rules_count: usize,
 }
 
+/// The channel secrets and pair halves currently stored on disk. The form
+/// shows tokens as presence flags only, so a candidate with an empty token
+/// means keep the stored one; this snapshot is also what changed-detection
+/// compares exact values against.
+struct NotificationStored {
+    /// `(bot_token, chat_id)`.
+    telegram: Option<(String, String)>,
+    /// `(base_url, app, optional token)`.
+    herald: Option<(String, String, Option<String>)>,
+}
+
 impl Handler for EngineIpc {
     fn handle(&self, method: &str, params: &Value) -> Result<Value, String> {
         match method {
@@ -337,9 +348,9 @@ impl EngineIpc {
             // become preflight problems instead of failing the diff call —
             // same treatment as the resource page's invalid-input path.
             match self.notification_fields(section) {
-                Ok((fields, current)) => {
+                Ok((fields, current, stored)) => {
                     let (notification_rows, notification_problem) =
-                        notification_review_rows(&fields, &current);
+                        notification_review_rows(&fields, &current, &stored);
                     if problem.is_none() {
                         problem = notification_problem;
                     }
@@ -358,14 +369,35 @@ impl EngineIpc {
 
     /// Parses the `notification` section of a diff/apply candidate into the
     /// canonical panel-model fields, plus the on-disk baseline it diffs
-    /// against. Validation problems come back as Err here; the diff hook
-    /// turns them into preflight problems and apply refuses with the same
-    /// message, so the page shows them in the preflight card either way.
+    /// against and the stored channel values keeps compare against.
+    /// Validation problems come back as Err here; the diff hook turns them
+    /// into preflight problems and apply refuses with the same message, so
+    /// the page shows them in the preflight card either way.
     fn notification_fields(
         &self,
         section: &Value,
-    ) -> Result<(NotificationFields, NotificationCurrent), String> {
-        let current = notification_current(&self.fresh_config()?);
+    ) -> Result<(NotificationFields, NotificationCurrent, NotificationStored), String> {
+        let config = self.fresh_config()?;
+        let current = notification_current(&config);
+        let stored = NotificationStored {
+            telegram: config
+                .notification
+                .channel("telegram")
+                .and_then(|c| match c {
+                    ChannelConfig::Telegram(t) => {
+                        Some((t.bot_token.expose().to_owned(), t.chat_id.clone()))
+                    }
+                    _ => None,
+                }),
+            herald: config.notification.channel("herald").and_then(|c| match c {
+                ChannelConfig::Herald(h) => Some((
+                    h.base_url.clone(),
+                    h.app.clone(),
+                    h.token.as_ref().map(|t| t.expose().to_owned()),
+                )),
+                _ => None,
+            }),
+        };
 
         let severity_min = match section.get("severity_min").and_then(Value::as_str) {
             Some(name) => {
@@ -379,7 +411,9 @@ impl EngineIpc {
             .unwrap_or(current.local_log);
 
         // Telegram: absent object or both fields empty = not configuring;
-        // exactly one filled = the prototype's pair-check failure.
+        // a filled token without a chat is the prototype's pair-check
+        // failure; an empty token keeps the stored one (the form shows
+        // presence flags only and can never re-display the token).
         let telegram = match section.get("telegram").filter(|v| v.is_object()) {
             None => None,
             Some(t) => {
@@ -387,31 +421,62 @@ impl EngineIpc {
                 let chat = t.get("chat_id").and_then(Value::as_str).unwrap_or("");
                 if token.is_empty() && chat.is_empty() {
                     None
-                } else if token.is_empty() || chat.is_empty() {
+                } else if (token.is_empty() && stored.telegram.is_none())
+                    || (!token.is_empty() && chat.is_empty())
+                {
+                    // Nothing stored to keep, or a new token without a chat:
+                    // the prototype's pair caption either way.
                     return Err("同时填写机器人令牌和接收会话 ID。".to_string());
                 } else {
-                    Some((token.to_owned(), chat.to_owned()))
+                    let kept_token = match (&stored.telegram, token.is_empty()) {
+                        (Some((stored_token, _)), true) => stored_token.clone(),
+                        _ => token.to_owned(),
+                    };
+                    Some((kept_token, chat.to_owned()))
                 }
             }
         };
+
+        // Herald keeps stored halves the same way: a cleared url or app
+        // field means keep that half when a channel is already configured,
+        // and an empty token keeps the stored one. Both halves empty = not
+        // configuring.
         let herald = match section.get("herald").filter(|v| v.is_object()) {
             None => None,
             Some(h) => {
                 let url = h.get("base_url").and_then(Value::as_str).unwrap_or("");
                 let app = h.get("app").and_then(Value::as_str).unwrap_or("");
+                let token = h.get("token").and_then(Value::as_str).unwrap_or("");
                 if url.is_empty() && app.is_empty() {
                     None
-                } else if url.is_empty() || app.is_empty() {
-                    return Err("填写 Herald 服务地址和应用 ID。".to_string());
                 } else {
-                    Some((
-                        url.to_owned(),
-                        app.to_owned(),
-                        h.get("token")
-                            .and_then(Value::as_str)
-                            .filter(|t| !t.is_empty())
-                            .map(str::to_owned),
-                    ))
+                    let halves = stored.herald.as_ref().map(|(stored_url, stored_app, _)| {
+                        (stored_url.clone(), stored_app.clone())
+                    });
+                    let (url, app) = match halves {
+                        Some((stored_url, stored_app)) => (
+                            if url.is_empty() {
+                                stored_url
+                            } else {
+                                url.to_owned()
+                            },
+                            if app.is_empty() {
+                                stored_app
+                            } else {
+                                app.to_owned()
+                            },
+                        ),
+                        None if url.is_empty() || app.is_empty() => {
+                            return Err("填写 Herald 服务地址和应用 ID。".to_string());
+                        }
+                        None => (url.to_owned(), app.to_owned()),
+                    };
+                    let token = if token.is_empty() {
+                        stored.herald.as_ref().and_then(|(_, _, t)| t.clone())
+                    } else {
+                        Some(token.to_owned())
+                    };
+                    Some((url, app, token))
                 }
             }
         };
@@ -424,6 +489,7 @@ impl EngineIpc {
                 herald,
             },
             current,
+            stored,
         ))
     }
 
@@ -743,9 +809,13 @@ impl EngineIpc {
     ) -> Result<(), String> {
         use toml_edit::{value, Array, Item, Table};
 
-        let (fields, current) = self.notification_fields(section)?;
-        let telegram_changed = fields.telegram.is_some() != current.telegram_present;
-        let herald_changed = fields.herald.is_some() != current.herald_present;
+        let (fields, current, stored) = self.notification_fields(section)?;
+        // Exact-value compares against the stored channels: a kept token
+        // (the form can not re-display it) compares equal, a chat-id edit
+        // or a re-entered token counts as an update even though the
+        // presence flags match.
+        let telegram_changed = fields.telegram != stored.telegram;
+        let herald_changed = fields.herald != stored.herald;
         if fields.severity_min == current.severity_min
             && fields.local_log == current.local_log
             && !telegram_changed
@@ -815,20 +885,20 @@ impl EngineIpc {
         if telegram_changed {
             applied.push(format!(
                 "Telegram → {}",
-                if fields.telegram.is_some() {
-                    "已配置"
-                } else {
-                    "未配置"
+                match (&fields.telegram, &stored.telegram) {
+                    (Some(_), None) => "已配置",
+                    (None, _) => "未配置",
+                    (Some(_), Some(_)) => "已更新",
                 }
             ));
         }
         if herald_changed {
             applied.push(format!(
                 "Herald → {}",
-                if fields.herald.is_some() {
-                    "已配置"
-                } else {
-                    "未配置"
+                match (&fields.herald, &stored.herald) {
+                    (Some(_), None) => "已配置",
+                    (None, _) => "未配置",
+                    (Some(_), Some(_)) => "已更新",
                 }
             ));
         }
@@ -1091,10 +1161,11 @@ fn severity_label(name: &str) -> &'static str {
 /// Review rows for one notification candidate plus the preflight verdict.
 /// Copy follows the prototype's notifications page (pair checks reuse its
 /// field captions verbatim); tokens never appear in any row — presence
-/// only (已配置/未配置).
+/// only (已配置/未配置), and a same-presence value change shows as 已更新.
 fn notification_review_rows(
     fields: &NotificationFields,
     current: &NotificationCurrent,
+    stored: &NotificationStored,
 ) -> (Vec<Value>, Option<String>) {
     let mut problem: Option<String> = None;
     if fields.telegram.is_none() && fields.herald.is_none() && !fields.local_log {
@@ -1123,12 +1194,26 @@ fn notification_review_rows(
             "current": if current.telegram_present { "已配置" } else { "未配置" },
             "proposed": if fields.telegram.is_some() { "已配置" } else { "未配置" },
         }));
+    } else if fields.telegram.is_some() && fields.telegram != stored.telegram {
+        // Same presence, different pair: a chat-id edit or a re-entered
+        // token. The token itself still never shows.
+        rows.push(json!({
+            "setting": "Telegram",
+            "current": "已配置",
+            "proposed": "已更新",
+        }));
     }
     if fields.herald.is_some() != current.herald_present {
         rows.push(json!({
             "setting": "Herald",
             "current": if current.herald_present { "已配置" } else { "未配置" },
             "proposed": if fields.herald.is_some() { "已配置" } else { "未配置" },
+        }));
+    } else if fields.herald.is_some() && fields.herald != stored.herald {
+        rows.push(json!({
+            "setting": "Herald",
+            "current": "已配置",
+            "proposed": "已更新",
         }));
     }
     // The panel section REPLACES the whole [notification] table (prototype
@@ -1904,5 +1989,79 @@ mod tests {
             )
             .expect_err("notification-only method must reject other bodies");
         assert_eq!(err, "missing params.notification");
+    }
+
+    #[test]
+    fn notification_apply_keeps_stored_secrets_the_form_cannot_show() {
+        // Seeded config carries a telegram channel; the form prefill shows
+        // the chat id but never the token, so a candidate with an empty
+        // token must keep the stored one (keep-semantics round trip).
+        let seeded = format!(
+            "{DEMO_CONFIG}\n[notification]\n[[notification.rules]]\nid = \"panel\"\nseverity_min = \"info\"\nchannels = [\"local-log\", \"telegram\"]\nlog = true\n\n[notification.channels.local-log]\ntype = \"local-log\"\nenabled = true\n\n[notification.channels.telegram]\ntype = \"telegram\"\nbot_token = \"123456:stored-token\"\nchat_id = \"-100old\"\n"
+        );
+        let config = Scratch::new("notify-keep-cfg");
+        let db = Scratch::new("notify-keep-db");
+        let ipc = handler_with_text(&config, &db, &seeded);
+
+        // Severity-only change with the prefilled chat and an empty token
+        // field: valid, no Telegram row (the stored pair survives). The
+        // 通知规则 row still shows — any apply replaces the whole section.
+        let (rows, valid, problem) = ipc
+            .candidate_review(&json!({
+                "notification": {
+                    "severity_min": "critical",
+                    "local_log": true,
+                    "telegram": {"token": "", "chat_id": "-100old"},
+                }
+            }))
+            .expect("review runs");
+        assert!(valid);
+        assert_eq!(problem, None);
+        let settings: Vec<String> = rows
+            .iter()
+            .map(|r| r["setting"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(
+            settings,
+            vec!["最低通知级别".to_owned(), "通知规则".to_owned()]
+        );
+
+        // Editing the chat id while leaving the token field empty keeps the
+        // stored token and reports an update, not a removal.
+        let reply = ipc
+            .handle(
+                "notifications.apply",
+                &json!({
+                    "notification": {
+                        "severity_min": "critical",
+                        "local_log": true,
+                        "telegram": {"token": "", "chat_id": "-100new"},
+                    }
+                }),
+            )
+            .expect("apply runs");
+        let applied: Vec<String> = reply["applied"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap().to_owned())
+            .collect();
+        assert!(applied.contains(&"最低通知级别 → 仅严重".to_owned()));
+        assert!(applied.contains(&"Telegram → 已更新".to_owned()));
+        assert!(!applied.iter().any(|line| line.contains("未配置")));
+
+        let updated = std::fs::read_to_string(config.path()).unwrap();
+        assert!(updated.contains("bot_token = \"123456:stored-token\""));
+        assert!(updated.contains("chat_id = \"-100new\""));
+        assert!(updated.contains("severity_min = \"critical\""));
+        let reloaded = custos_config::load(&updated).expect("written config loads");
+        match reloaded.notification.channel("telegram") {
+            Some(custos_config::ChannelConfig::Telegram(t)) => {
+                assert_eq!(t.bot_token.expose(), "123456:stored-token");
+                assert_eq!(t.chat_id, "-100new");
+            }
+            other => panic!("telegram channel missing after keep-apply: {other:?}"),
+        }
+        std::fs::remove_file(config.path().with_extension("toml.bak")).ok();
     }
 }
