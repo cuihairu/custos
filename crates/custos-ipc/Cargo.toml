@@ -1,0 +1,22 @@
+[package]
+name = "custos-ipc"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Local engine IPC: length-prefixed JSON over a unix socket (tray/panel <-> engine)"
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tracing = "0.1"
+# Local sockets with one API across platforms: real unix sockets on
+# unix-like systems, named pipes as the local equivalent on Windows.
+interprocess = "2"
+
+[target.'cfg(unix)'.dependencies]
+# getuid() for the per-user /tmp fallback socket path (multi-user desktops).
+libc = "0.2"
+
+[dev-dependencies]
+tempfile = "3"
