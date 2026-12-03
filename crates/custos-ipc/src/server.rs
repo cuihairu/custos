@@ -68,38 +68,8 @@ impl IpcServer {
                 }
             }
         }
-        let name = to_local_name(&path).map_err(BindError::Io)?;
-        let listener = ListenerOptions::new()
-            .name(name)
-            .create_sync()
-            .map_err(BindError::Io)?;
-        let server = IpcServer {
-            listener,
-            path: path.clone(),
-        };
-        server.harden_permissions();
-        Ok(server)
+        bind_with_harden(&path, harden_permissions)
     }
-
-    /// Restrict the socket file to its owner (0600). On a user-session
-    /// runtime dir the parent is already private; this closes the door for
-    /// system paths and /tmp fallbacks alike. Windows named pipes carry
-    /// their own per-user default ACL, nothing to do there.
-    #[cfg(unix)]
-    fn harden_permissions(&self) {
-        use std::os::unix::fs::PermissionsExt;
-        let perms = std::fs::Permissions::from_mode(0o600);
-        if let Err(err) = std::fs::set_permissions(&self.path, perms) {
-            tracing::warn!(
-                target: "custos::ipc",
-                error = %err,
-                "could not tighten socket permissions"
-            );
-        }
-    }
-
-    #[cfg(not(unix))]
-    fn harden_permissions(&self) {}
 
     /// The bound socket path (for logging and cleanup).
     pub fn path(&self) -> &Path {
@@ -143,6 +113,100 @@ impl IpcServer {
             })
             .expect("spawn the ipc accept loop")
     }
+}
+
+/// Bind with an injected hardening step (the seam the tests drive). On
+/// unix the socket is staged inside a private directory and only renamed
+/// to its public path once it is hardened; on Windows named pipes carry
+/// their own per-user default ACL, so the listener is created directly.
+fn bind_with_harden(
+    path: &Path,
+    harden: impl FnOnce(&Path) -> io::Result<()>,
+) -> Result<IpcServer, BindError> {
+    #[cfg(unix)]
+    {
+        bind_unix_with_harden(path, harden)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = harden;
+        let name = to_local_name(path).map_err(BindError::Io)?;
+        let listener = ListenerOptions::new()
+            .name(name)
+            .create_sync()
+            .map_err(BindError::Io)?;
+        Ok(IpcServer {
+            listener,
+            path: path.to_path_buf(),
+        })
+    }
+}
+
+/// Unix bind, window-free: the socket file is born with default (lax)
+/// permissions, so binding straight at the public path leaves a
+/// bind→harden window in which same-uid processes can connect and drive
+/// the engine (audit P3-2). Staging inside a 0700 directory keeps the lax
+/// socket unreachable, and the atomic rename publishes it only once it is
+/// owner-only. Hardening failure is fatal (fail-closed): the caller gets
+/// an error and no socket ever appears at the public path — a lax engine
+/// control socket must not serve.
+#[cfg(unix)]
+fn bind_unix_with_harden(
+    path: &Path,
+    harden: impl FnOnce(&Path) -> io::Result<()>,
+) -> Result<IpcServer, BindError> {
+    let staging = staging_dir(path);
+    // Pid reuse after a crash can leave the old staging dir behind.
+    let _ = std::fs::remove_dir_all(&staging);
+    std::fs::create_dir(&staging).map_err(BindError::Io)?;
+    let staged = staging.join("s.sock");
+    let outcome = (|| {
+        let name = to_local_name(&staged).map_err(BindError::Io)?;
+        let listener = ListenerOptions::new()
+            .name(name)
+            .create_sync()
+            .map_err(BindError::Io)?;
+        harden(&staged).map_err(BindError::Io)?;
+        std::fs::rename(&staged, path).map_err(BindError::Io)?;
+        Ok(IpcServer {
+            listener,
+            path: path.to_path_buf(),
+        })
+    })();
+    // Cleanup in both outcomes: on success the socket was renamed out of
+    // the staging dir (leaving it empty); on failure the staged socket is
+    // unlinked so the listener (dropped with the local) never serves under
+    // any reachable name.
+    let _ = std::fs::remove_file(&staged);
+    let _ = std::fs::remove_dir(&staging);
+    outcome
+}
+
+/// `<parent>/.custos-ipc-bind.<pid>`: per-process staging directory that
+/// holds the socket file until it is owner-only (see
+/// [`bind_unix_with_harden`]).
+#[cfg(unix)]
+fn staging_dir(path: &Path) -> PathBuf {
+    path.parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join(format!(".custos-ipc-bind.{}", std::process::id()))
+}
+
+/// Restrict the socket file to its owner (0600). On a user-session
+/// runtime dir the parent is already private; this closes the door for
+/// system paths and /tmp fallbacks alike.
+#[cfg(unix)]
+fn harden_permissions(path: &Path) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+}
+
+/// Windows named pipes carry their own per-user default ACL, nothing to
+/// harden.
+#[cfg(not(unix))]
+fn harden_permissions(_path: &Path) -> io::Result<()> {
+    Ok(())
 }
 
 /// Serve one client connection until it closes. Requests are handled
@@ -258,6 +322,58 @@ mod tests {
         let server = IpcServer::bind(&path).expect("bind");
         let mode = std::fs::metadata(&path).expect("meta").permissions().mode();
         assert_eq!(mode & 0o777, 0o600, "socket must be owner-only");
+        let _handle = server.serve_in_background(Arc::new(Echo));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bind_fails_closed_when_hardening_fails() {
+        let (path, _guard) = temp_socket("fail-closed");
+        // A lax engine control socket must not serve: hardening failure is
+        // a bind failure (was: a warn and a wide-open listener).
+        let err = bind_with_harden(&path, |_| Err(std::io::Error::other("chmod unavailable")))
+            .expect_err("hardening failure must fail the bind");
+        assert!(matches!(err, BindError::Io(_)), "got: {err:?}");
+        assert!(!path.exists(), "no socket may remain at the public path");
+        assert!(
+            !staging_dir(&path).exists(),
+            "staging dir left behind after failure"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hardening_runs_before_the_public_path_exists() {
+        let (path, _guard) = temp_socket("window");
+        let public = path.clone();
+        // The socket is born lax; the public name must not exist until the
+        // hardening step has run (the bind→chmod window is closed by
+        // staging + atomic rename, so no observer can connect early).
+        let server = bind_with_harden(&path, move |staged| {
+            assert!(staged.exists(), "harden must see the staged socket");
+            assert!(
+                !public.exists(),
+                "public path must not exist while the socket is still lax"
+            );
+            Ok(())
+        })
+        .expect("bind with spied harden");
+        let _handle = server.serve_in_background(Arc::new(Echo));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bind_leaves_no_staging_directory_behind() {
+        let (path, _guard) = temp_socket("staging-cleanup");
+        let server = IpcServer::bind(&path).expect("bind");
+        let parent = path.parent().expect("parent");
+        let leftovers: Vec<String> = std::fs::read_dir(parent)
+            .expect("read parent")
+            .filter_map(Result::ok)
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with(".custos-ipc-bind"))
+            .collect();
+        assert!(leftovers.is_empty(), "staging leftovers: {leftovers:?}");
         let _handle = server.serve_in_background(Arc::new(Echo));
     }
 
