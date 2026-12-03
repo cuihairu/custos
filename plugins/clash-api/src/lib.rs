@@ -474,6 +474,39 @@ mod tests {
         std::env::remove_var("https_proxy");
     }
 
+    /// Joins a server thread within a budget. A thread that never finishes
+    /// must fail the test loudly instead of deadlocking the whole binary:
+    /// an unconditional `join()` here was the audit's P3-1 silent stall
+    /// (client never connects → `accept` never returns → suite hangs with
+    /// no panic, the same shape as the opaque 30-minute CI stall noted in
+    /// ci.yml). The watcher thread leaks on timeout; a test process can
+    /// live with that, a deadlocked one cannot.
+    fn join_with_timeout(handle: std::thread::JoinHandle<()>, budget: Duration) -> bool {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = handle.join();
+            let _ = tx.send(());
+        });
+        rx.recv_timeout(budget).is_ok()
+    }
+
+    #[test]
+    fn bounded_join_reports_a_hung_thread_instead_of_hanging() {
+        // A thread parked forever: the bounded join must come back false
+        // within the budget, not hang the suite.
+        let handle = std::thread::spawn(|| loop {
+            std::thread::park();
+        });
+        let started = std::time::Instant::now();
+        let completed = join_with_timeout(handle, Duration::from_millis(200));
+        assert!(!completed, "a parked thread must not report completion");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "bounded join must return near the budget, got {:?}",
+            started.elapsed()
+        );
+    }
+
     #[test]
     fn non_2xx_maps_to_rejected() {
         // A plain TCP "server" that answers 401 for any request.
@@ -499,7 +532,10 @@ mod tests {
             }
             Ok(_) => panic!("401 must not pass as success"),
         }
-        handle.join().expect("server thread");
+        assert!(
+            join_with_timeout(handle, Duration::from_secs(10)),
+            "server thread hung — fail loudly instead of stalling the suite"
+        );
     }
 
     /// LIVE verification against a real controller (2026-11-15 router
