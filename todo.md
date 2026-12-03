@@ -7,7 +7,8 @@
 - [x] AUDIT-IRON [P1] 全局铁律①注释语言 FAIL:2 个文件,21 行中文注释(2026-12-03 对抗审查,发现 ①)
   - 闭环注记 `57925e4`（2026-12-04）：21 行中文注释全部英文化（ipc.rs 20 + schema.rs 1；面板中文 UI 文案/错误消息属字符串字面量=产品本体，一律不动）；同批清掉审计未列但同违「注释只允许英文字形」的 3 行韩/土文引文（windows.rs、netif.rs、windows_parsers.rs 各 1，改为 ASCII 描述、真实字面量仍在紧邻 fixture 数组/测试数据里）；改后自写审计同款扫描器（注释跨度逐行解析、跳过字符串字面量）按全字形口径（汉/假名/谚文/西里尔/阿拉伯+CJK 括号）复扫全仓 .rs 归零；非 Rust 代码文件（lua/sh/yml/toml/js）注释同扫归零。门槛全绿：fmt、clippy -D warnings、doc、全量 `cargo test --workspace`（unset 代理环境）59 二进制 746 passed 0 failed exit 0——与审计基线数字一致。
 
-- [ ] AUDIT-P2-1 [P2] env 代理默认值劫持控制器调用
+- [x] AUDIT-P2-1 [P2] env 代理默认值劫持控制器调用
+  - 闭环注记 `badb8dd`（2026-12-04）：`ClashClient::new` 显式 `.proxy(None)`——ureq 3.5.0 `Config::default()` 会继承 `HTTP_PROXY` 族环境变量且 `NoProxy` 无内建 loopback 例外（审计 P2-1 事实链），控制器（loopback/LAN）调用从此不随 shell 环境漂移：自愈死锁（被管代理挂=控制面也挂）与 Bearer 密钥外泄给环境代理两条路径一并堵死；与 telegram `with_proxy` 显式代理的既有取向一致（显式 config 不读环境）。RED 先行：新测试 `controller_calls_ignore_proxy_environment_variables` 四个代理变量全指死端口、本地假控制器回 `/version`——修前实证 `Unreachable("io: Connection refused (os error 111)")`（劫持复现），修后绿；双向对照：带本机真实代理环境（审计复死环境）跑 clash-api 10 passed 0 failed 1 ignored，unset 后同绿。测试沿用既有 `ENV.lock()` 互斥（环境变量是进程全局量）。fmt/clippy -D warnings 绿。
 
 - [ ] AUDIT-P3-1 [P3] 测试静默死锁
 
