@@ -2,7 +2,7 @@
 
 ## 对抗审查发现(2026-12-03)
 
-> 2026-12-03 外部对抗审查(只读,结论:需返工)。逐条带 file:line 证据;报告在旗舰 scratch `audit-reports/custos.md`。
+> 2026-12-03 外部对抗审查(只读,结论:需返工)。逐条带 file:line 证据;报告在旗舰 scratch `audit-reports/custos.md`。**本区 4 条已闭环(2026-12-04)。**
 
 - [x] AUDIT-IRON [P1] 全局铁律①注释语言 FAIL:2 个文件,21 行中文注释(2026-12-03 对抗审查,发现 ①)
   - 闭环注记 `57925e4`（2026-12-04）：21 行中文注释全部英文化（ipc.rs 20 + schema.rs 1；面板中文 UI 文案/错误消息属字符串字面量=产品本体，一律不动）；同批清掉审计未列但同违「注释只允许英文字形」的 3 行韩/土文引文（windows.rs、netif.rs、windows_parsers.rs 各 1，改为 ASCII 描述、真实字面量仍在紧邻 fixture 数组/测试数据里）；改后自写审计同款扫描器（注释跨度逐行解析、跳过字符串字面量）按全字形口径（汉/假名/谚文/西里尔/阿拉伯+CJK 括号）复扫全仓 .rs 归零；非 Rust 代码文件（lua/sh/yml/toml/js）注释同扫归零。门槛全绿：fmt、clippy -D warnings、doc、全量 `cargo test --workspace`（unset 代理环境）59 二进制 746 passed 0 failed exit 0——与审计基线数字一致。
@@ -13,7 +13,8 @@
 - [x] AUDIT-P3-1 [P3] 测试静默死锁
   - 闭环注记 `968017d`（2026-12-04）：`non_2xx_maps_to_rejected` 的无条件 `handle.join()` 换成 `join_with_timeout(handle, 10s)`（channel `recv_timeout` 模式，审计建议路径）——server 线程永不返回时测试响亮失败而非整包静默挂死（正是 ci.yml:113-115 记录的 30 分钟 opaque stall 形态）。新测试 `bounded_join_reports_a_hung_thread_instead_of_hanging` 用永久 park 的线程证明有界 join 在预算内返回 false。范围核实：仓内其余 `handle.join()` 全在 custos-probe/dashboard 等裸 socket 测试里（自研网络栈、不经 ureq、无 env 代理劫持面），不在本条发现内；clash-api 侧另由 AUDIT-P2-1 的 `.proxy(None)` 从根上消除了「客户端被劫走→accept 永不返回」的成因，本条是纵深防御（任何成因的挂死都响亮失败）。双向验证：unset 与带代理环境各跑 clash-api 11 passed 0 failed 1 ignored；fmt/clippy -D warnings 绿。
 
-- [ ] AUDIT-P3-2 [P3] IPC bind→chmod TOCTOU + chmod 失败 fail-open
+- [x] AUDIT-P3-2 [P3] IPC bind→chmod TOCTOU + chmod 失败 fail-open
+  - 闭环注记 `ea6a8f0`（2026-12-04）：两半都修。①fail-closed：`harden_permissions` 失败从 warn-and-continue 改为 `Err(BindError::Io)`——宽松 socket 拒绝服务（审计「收紧失败=继续以宽松权限服务」的 fail-open 反转），且失败路径同步清掉暂存 socket/目录、listener 落 drop，公开路径上永远不出现 socket；②TOCTOU 窗口闭合（审计只建议 fail-closed，窗口本判「价值有限」，本批一并关死）：unix 下 socket 改在 `<parent>/.custos-ipc-bind.<pid>`（0700）暂存目录里诞生并收紧到 0600，硬化成功后才原子 `rename` 到公开路径——宽松态的 socket 在私有目录里不可达，公开名出现的瞬间已是 owner-only（纯 std 实现，零新依赖，不碰进程级 umask）；Windows named pipe 保持直建（自带 per-user ACL）。契约测试三枚（经 `bind_with_harden` 注入缝）：硬化失败→Err 且公开路径/暂存目录零残留；硬化执行时公开路径必须尚不存在（窗口机制的确定性断言）；bind 后无暂存目录残留。修程中抓到并修掉自引入 bug：成功路径漏删暂存目录（新测试当场抓红）。验证：custos-ipc 20 passed（含既有 stale/live/perms/并发测试全过，stale 文件替换与 AlreadyRunning 语义不变）、windows-gnu check 绿（cfg(not(unix)) 分支）、全量 `cargo test --workspace`（unset 代理）59 二进制 751 passed 0 failed exit 0。RED 证据=审计实测（server.rs:92-98 warn-only 即现状），本条测试为契约钉死。
 
 > 依据 `docs/guide/`（roadmap §14、agent-protocol §15.4、adr-principles §17、plugins.md 用户裁定 2026-10-29）拆解。
 > 规则：一项 = 一个可独立验收的交付物；完成后打勾并在行尾记 commit hash；阶段验收门全绿才勾 roadmap.md「落地跟踪」对应行。
