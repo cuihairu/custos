@@ -73,6 +73,13 @@ impl ClashClient {
                 // Status codes are data here (401/404 carry different
                 // meanings than a refused socket), not errors.
                 .http_status_as_error(false)
+                // Never inherit HTTP_PROXY-style env vars (ureq's
+                // Config::default does). The controller is loopback/LAN and
+                // must stay reachable exactly when the managed proxy is
+                // down — routing controller traffic through it is a
+                // self-healing deadlock — and the Bearer secret must not
+                // reach whatever proxy the shell exports.
+                .proxy(None)
                 .build(),
         );
         Self {
@@ -424,6 +431,47 @@ mod tests {
             err.to_string().starts_with("controller unreachable: "),
             "got: {err}"
         );
+    }
+
+    #[test]
+    fn controller_calls_ignore_proxy_environment_variables() {
+        let _guard = ENV.lock().unwrap();
+        // A local listener plays the controller; every proxy env flavor
+        // points at a dead port. The agent must connect DIRECTLY (explicit
+        // no-proxy): inheriting ureq's env default would route the call
+        // into the dead proxy and a live controller would look unreachable
+        // — exactly the self-healing deadlock the 2026-12-03 audit flagged
+        // (the managed proxy being down is what triggers recovery, so the
+        // controller path must not depend on it; the Bearer secret must not
+        // reach whatever proxy the shell exports either).
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            use std::io::{Read, Write};
+            let mut buf = [0u8; 1024];
+            let _ = stream.read(&mut buf);
+            let body = br#"{"version":"test"}"#;
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(head.as_bytes());
+            let _ = stream.write_all(body);
+        });
+        let dead = "http://127.0.0.1:1";
+        std::env::set_var("HTTP_PROXY", dead);
+        std::env::set_var("http_proxy", dead);
+        std::env::set_var("HTTPS_PROXY", dead);
+        std::env::set_var("https_proxy", dead);
+        let client = ClashClient::new(format!("http://{addr}"), None);
+        let version = client.version().expect("direct call must ignore proxy env");
+        assert_eq!(version, "test");
+        handle.join().expect("server thread");
+        std::env::remove_var("HTTP_PROXY");
+        std::env::remove_var("http_proxy");
+        std::env::remove_var("HTTPS_PROXY");
+        std::env::remove_var("https_proxy");
     }
 
     #[test]
