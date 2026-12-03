@@ -295,7 +295,7 @@ pub(super) struct RawConfig {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct RawService {
-    /// Engine tick interval in milliseconds (the 检查周期 of the settings
+    /// Engine tick interval in milliseconds (the check interval of the settings
     /// panel, which edits it in seconds). 0 is rejected: a zero tick would
     /// spin the loop.
     pub(crate) interval_ms: u64,

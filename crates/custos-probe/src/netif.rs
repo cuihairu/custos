@@ -190,7 +190,8 @@ const NETSH_STATE_DISCONNECTED: [&str; 12] = [
 
 /// Splits a `netsh interface show interface` row into column cells. A run
 /// of two or more spaces separates cells; a single space stays inside a
-/// cell so localized multi-word values (ko 「사용 안 함」, tr 「Devre dışı」)
+/// cell so localized multi-word values (the Korean and Turkish "disabled"
+/// forms quoted in the fixture arrays)
 /// are one cell. Same shape as custos-platform/src/windows.rs.
 fn netsh_cells(line: &str) -> Vec<String> {
     let mut cells = Vec::new();

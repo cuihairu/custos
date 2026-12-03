@@ -2,7 +2,7 @@
 //! settings panel and tray consume, served on the local socket from
 //! `custos start`.
 //!
-//! Liveness IS the status: a panel's green 服务运行中 badge means the socket
+//! Liveness IS the status: a panel's green "service running" badge means the socket
 //! answered — there is no static state behind it. Configuration truth is
 //! reported from the running process (argv) plus the validated config
 //! snapshot; applies persist what the engine owns (`[service].interval_ms`
@@ -71,8 +71,8 @@ struct ResourceFields {
 /// Notification candidate from the notifications page (setux-002
 /// deliverable 6): the canonical panel-model section — one catch-all rule
 /// plus the channels the prototype form drives. Applying it REPLACES the
-/// whole `[notification]` section (the prototype's 面板规则整体替换 TOML
-/// 通知段 semantics, stated verbatim in the review).
+/// whole `[notification]` section (the prototype's "the panel replaces
+/// the whole TOML notification section" semantics, stated verbatim in the review).
 struct NotificationFields {
     severity_min: Severity,
     local_log: bool,
@@ -147,7 +147,7 @@ impl EngineIpc {
             latest.entry(row.resource_id.as_str()).or_insert(row);
         }
         // Who depends on whom, for the resources page's downstream sentence
-        // ("X 是 Y 的前置资源").
+        // ("X is a prerequisite of Y").
         let mut dependents: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
         for r in &self.ctx.config.resources {
             for d in &r.dependencies {
@@ -167,8 +167,9 @@ impl EngineIpc {
             .resources
             .iter()
             .map(|r| {
-                // 等待依赖: an upstream is failing, so this resource is not
-                // judged on its own probe (the engine skips gated checks).
+                // Waiting on a dependency: an upstream is failing, so this
+                // resource is not judged on its own probe (the engine skips
+                // gated checks).
                 let waiting_on_dep = r.dependencies.iter().any(|d| {
                     latest
                         .get(d.target_resource_id.as_str())
@@ -241,7 +242,7 @@ impl EngineIpc {
                 "db_path": self.ctx.db_path,
             },
             "sources": {
-                // 运行参数 source: UCI on OpenWrt (the init script passes
+                // Runtime-parameter source: UCI on OpenWrt (the init script passes
                 // them as flags), otherwise the process/service definition.
                 "runtime": if custos_platform::openwrt::is_openwrt() {
                     "UCI"
@@ -254,7 +255,7 @@ impl EngineIpc {
         })
     }
 
-    /// Validates a candidate and returns the review rows (设置/当前值/新值)
+    /// Validates a candidate and returns the review rows (setting/current/proposed)
     /// for the apply-review page. Both sections are optional: `service`
     /// drives the service page flow, `resource` the resources page flow.
     /// Pure beyond the config file existence probe, so it is safe to call
@@ -710,12 +711,12 @@ impl EngineIpc {
 
         // Notification section: the canonical panel-model section replaces
         // the whole [notification] table (prototype semantics, stated in
-        // the review's 通知规则 row).
+        // the review's notification-rules row).
         if let Some(section) = params.get("notification").filter(|v| v.is_object()) {
             self.write_notification_section(section, &mut applied)?;
         }
 
-        // The consequence the panel shows (服务重启提示): restart through
+        // The consequence the panel shows (a service restart): restart through
         // the platform controller when one supervises us; a foreground
         // process honestly reports "written, restart pending".
         let supervised = service_unit_state().is_some();
@@ -1016,8 +1017,8 @@ impl EngineIpc {
     }
 
     /// Notification truth for the notifications page. Tokens never leave
-    /// the process: only presence flags cross the socket (预览不会显示
-    /// 令牌, per the prototype footer).
+    /// the process: only presence flags cross the socket (the preview
+    /// never shows tokens, per the prototype footer).
     fn notify_get(&self) -> Value {
         let notification = &self.ctx.config.notification;
         let channels: Vec<Value> = notification
@@ -1059,10 +1060,10 @@ impl EngineIpc {
             .collect();
         // The prototype form's current values: chat ids and URLs are not
         // credentials and pre-fill the form; tokens come back as presence
-        // flags only (预览不会显示令牌, per the prototype footer).
+        // flags only (the preview never shows tokens, per the prototype footer).
         let current = notification_current(&self.ctx.config);
         json!({
-            // 运行参数 badge semantics: the desktop panel reads the TOML
+            // Runtime-parameter badge semantics: the desktop panel reads the TOML
             // notification section; the LuCI override is an OpenWrt face
             // and shows up as UCI there, not here.
             "source": "TOML",
@@ -1106,8 +1107,8 @@ impl EngineIpc {
     }
 }
 
-/// `5000 -> "5 秒"`, `2500 -> "2.5 秒"`: seconds as the prototype copy
-/// writes them.
+/// `5000 -> "5 s"`, `2500 -> "2.5 s"`: seconds as the prototype copy
+/// writes them (the shipped strings carry the Chinese unit glyph).
 fn fmt_secs(ms: u64) -> String {
     if ms.is_multiple_of(1000) {
         format!("{} 秒", ms / 1000)
@@ -1126,7 +1127,8 @@ fn dep_display(config: &ValidatedConfig, id: &str) -> String {
 }
 
 /// Baseline notification facts from the validated config: the catch-all
-/// rule's severity (the page's 最低通知级别), whether a local-log channel
+/// rule's severity (the page's minimum-severity selector), whether a
+/// local-log channel
 /// is enabled, and which of the prototype-form channels exist.
 fn notification_current(config: &ValidatedConfig) -> NotificationCurrent {
     let notification = &config.notification;
@@ -1161,7 +1163,8 @@ fn severity_label(name: &str) -> &'static str {
 /// Review rows for one notification candidate plus the preflight verdict.
 /// Copy follows the prototype's notifications page (pair checks reuse its
 /// field captions verbatim); tokens never appear in any row — presence
-/// only (已配置/未配置), and a same-presence value change shows as 已更新.
+/// only (configured/not configured), and a same-presence value change
+/// shows as updated.
 fn notification_review_rows(
     fields: &NotificationFields,
     current: &NotificationCurrent,
@@ -1169,7 +1172,8 @@ fn notification_review_rows(
 ) -> (Vec<Value>, Option<String>) {
     let mut problem: Option<String> = None;
     if fields.telegram.is_none() && fields.herald.is_none() && !fields.local_log {
-        // 打开并至少启用一个有效渠道后… — none enabled is a no-op apply.
+        // Prototype caption ("enable at least one valid channel…") —
+        // none enabled is a no-op apply.
         problem = Some("至少启用一个有效通知渠道。".to_string());
     }
 
@@ -1547,7 +1551,7 @@ mod tests {
         let items = list["resources"].as_array().unwrap();
         let worker = items.iter().find(|r| r["id"] == "worker").unwrap();
         // Its own probe succeeds, but the failing upstream gates the check:
-        // the page shows 等待依赖, not 健康.
+        // the page shows waiting-on-dependency, not healthy.
         assert_eq!(worker["state"], "wait");
         assert_eq!(worker["dependencies"], json!(["上游服务"]));
         let upstream = items.iter().find(|r| r["id"] == "upstream").unwrap();
@@ -1688,7 +1692,7 @@ mod tests {
             "upstream"
         );
 
-        // Clear the edge again through the page's 无 option.
+        // Clear the edge again through the page's "none" option.
         let reply = ipc
             .handle(
                 "resources.apply",
@@ -2005,7 +2009,8 @@ mod tests {
 
         // Severity-only change with the prefilled chat and an empty token
         // field: valid, no Telegram row (the stored pair survives). The
-        // 通知规则 row still shows — any apply replaces the whole section.
+        // notification-rules row still shows — any apply replaces the whole
+        // section.
         let (rows, valid, problem) = ipc
             .candidate_review(&json!({
                 "notification": {

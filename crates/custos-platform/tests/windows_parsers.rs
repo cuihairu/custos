@@ -110,7 +110,7 @@ fn netsh_interface_list_parses_states() {
 fn netsh_interface_list_recognizes_localized_states() {
     // R12: ja/fr/de/ko/tr localize the Admin State and State values; only
     // matching en/zh-CN left every interface down on those systems. The
-    // multi-word disabled forms (ko 「사용 안 함」, tr 「Devre dışı」) stay one
+    // multi-word disabled forms (Korean and Turkish) stay one
     // column cell and must not be misread as enabled.
     let output = "\
 有効        接続済み    有線     イーサネット 2
