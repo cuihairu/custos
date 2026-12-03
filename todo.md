@@ -10,7 +10,8 @@
 - [x] AUDIT-P2-1 [P2] env 代理默认值劫持控制器调用
   - 闭环注记 `badb8dd`（2026-12-04）：`ClashClient::new` 显式 `.proxy(None)`——ureq 3.5.0 `Config::default()` 会继承 `HTTP_PROXY` 族环境变量且 `NoProxy` 无内建 loopback 例外（审计 P2-1 事实链），控制器（loopback/LAN）调用从此不随 shell 环境漂移：自愈死锁（被管代理挂=控制面也挂）与 Bearer 密钥外泄给环境代理两条路径一并堵死；与 telegram `with_proxy` 显式代理的既有取向一致（显式 config 不读环境）。RED 先行：新测试 `controller_calls_ignore_proxy_environment_variables` 四个代理变量全指死端口、本地假控制器回 `/version`——修前实证 `Unreachable("io: Connection refused (os error 111)")`（劫持复现），修后绿；双向对照：带本机真实代理环境（审计复死环境）跑 clash-api 10 passed 0 failed 1 ignored，unset 后同绿。测试沿用既有 `ENV.lock()` 互斥（环境变量是进程全局量）。fmt/clippy -D warnings 绿。
 
-- [ ] AUDIT-P3-1 [P3] 测试静默死锁
+- [x] AUDIT-P3-1 [P3] 测试静默死锁
+  - 闭环注记 `968017d`（2026-12-04）：`non_2xx_maps_to_rejected` 的无条件 `handle.join()` 换成 `join_with_timeout(handle, 10s)`（channel `recv_timeout` 模式，审计建议路径）——server 线程永不返回时测试响亮失败而非整包静默挂死（正是 ci.yml:113-115 记录的 30 分钟 opaque stall 形态）。新测试 `bounded_join_reports_a_hung_thread_instead_of_hanging` 用永久 park 的线程证明有界 join 在预算内返回 false。范围核实：仓内其余 `handle.join()` 全在 custos-probe/dashboard 等裸 socket 测试里（自研网络栈、不经 ureq、无 env 代理劫持面），不在本条发现内；clash-api 侧另由 AUDIT-P2-1 的 `.proxy(None)` 从根上消除了「客户端被劫走→accept 永不返回」的成因，本条是纵深防御（任何成因的挂死都响亮失败）。双向验证：unset 与带代理环境各跑 clash-api 11 passed 0 failed 1 ignored；fmt/clippy -D warnings 绿。
 
 - [ ] AUDIT-P3-2 [P3] IPC bind→chmod TOCTOU + chmod 失败 fail-open
 
