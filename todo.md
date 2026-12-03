@@ -1,5 +1,17 @@
 # Custos 实施待办（原子清单）
 
+## 对抗审查发现(2026-12-03)
+
+> 2026-12-03 外部对抗审查(只读,结论:需返工)。逐条带 file:line 证据;报告在旗舰 scratch `audit-reports/custos.md`。
+
+- [ ] AUDIT-IRON [P1] 全局铁律①注释语言 FAIL:2 个文件,21 行中文注释(2026-12-03 对抗审查,发现 ①)
+
+- [ ] AUDIT-P2-1 [P2] env 代理默认值劫持控制器调用
+
+- [ ] AUDIT-P3-1 [P3] 测试静默死锁
+
+- [ ] AUDIT-P3-2 [P3] IPC bind→chmod TOCTOU + chmod 失败 fail-open
+
 > 依据 `docs/guide/`（roadmap §14、agent-protocol §15.4、adr-principles §17、plugins.md 用户裁定 2026-10-29）拆解。
 > 规则：一项 = 一个可独立验收的交付物；完成后打勾并在行尾记 commit hash；阶段验收门全绿才勾 roadmap.md「落地跟踪」对应行。
 > 骨架基线（commit `de3aa0d`）：workspace 11 crate、领域模型主体、状态机转换表、依赖图环检测、配置校验 v1、CLI `validate`。
