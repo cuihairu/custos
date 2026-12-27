@@ -469,15 +469,15 @@ pub fn load(config_text: &str) -> Result<ValidatedConfig, ConfigError> {
                     .unwrap_or_else(|| "probe".to_owned()),
             })
         } else {
-            raw_resource.probe.clone().map_or_else(
-                || serde_json::Value::Null,
-                |p| {
+            raw_resource
+                .probe
+                .clone()
+                .map_or(serde_json::Value::Null, |p| {
                     // Carry the full probe table verbatim so the native probes
                     // (http/tcp/dns/tls-cert/disk/mem/cpu/log/docker/icmp/proxy/
                     // database/systemd) see their own fields at runtime.
                     serde_json::to_value(p).unwrap_or(serde_json::Value::Null)
-                },
-            )
+                })
         };
 
         resources.push(Resource {
