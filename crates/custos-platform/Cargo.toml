@@ -13,7 +13,7 @@ thiserror = { workspace = true }
 # systemd service control over D-Bus (todo.md P2 matrix: zbus
 # org.freedesktop.systemd1); no-default-features keeps the sync (async-io)
 # blocking API without pulling tokio into the tree.
-zbus = "6"
+zbus = "6.12"
 
 [target.'cfg(windows)'.dependencies]
 # SCM service control (todo.md P2 matrix: windows-service ServiceManager).
